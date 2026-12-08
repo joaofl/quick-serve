@@ -1,8 +1,8 @@
 //! Runs the real `quick-serve` binary and serves a folder of test files.
 //!
-//! With `QUICK_SERVE_E2E=gui`, the same tests run against the window
-//! instead: `quick-serve-gui`, which starts the servers given on its command
-//! line, with its UI running. It needs a display (`xvfb-run` gives one).
+//! With `QUICK_SERVE_E2E=gui`, the same tests run in the window instead:
+//! one `quick-serve-gui`, set up through its widgets for each test (see
+//! `window_mode.rs`). It needs a display (`xvfb-run` gives one).
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -86,12 +86,16 @@ pub fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// A running `quick-serve --headless` process, killed on drop
+/// The servers of a test: a `quick-serve --headless` process, killed on
+/// drop, or (with `QUICK_SERVE_E2E=gui`) the shared window, set up for it
 pub struct Server {
-    child: Child,
-    output: Arc<Mutex<String>>,
-    /// Where the window keeps its settings: not the user's
-    _settings: Option<tempfile::TempDir>,
+    backend: Backend,
+}
+
+enum Backend {
+    Process { child: Child, output: Arc<Mutex<String>> },
+    #[cfg(feature = "inspection")]
+    Window { turn: crate::window_mode::Turn, from: u64 },
 }
 
 impl Server {
@@ -105,27 +109,18 @@ impl Server {
 
     /// Starts quick-serve without waiting for it
     pub fn spawn(dir: &Path, bind_ip: &str, args: &[String]) -> Server {
-        let mut settings = None;
-        let mut cmd = if in_window() {
-            let Some(gui) = option_env!("CARGO_BIN_EXE_quick-serve-gui") else {
-                panic!("quick-serve-gui is not built: it needs the ui feature");
-            };
-            let dir = tempfile::tempdir().unwrap();
-            let mut cmd = Command::new(gui);
-            cmd.env("QUICK_SERVE_SETTINGS", dir.path().join("settings.ron"));
-            settings = Some(dir);
-            cmd
-        } else {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
-            cmd.arg("--headless");
-            cmd
-        };
-        cmd.arg(format!("--serve-dir={}", dir.display()))
+        if in_window() {
+            return Server::in_window(dir, bind_ip, args);
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quick-serve"))
+            .arg("--headless")
+            .arg(format!("--serve-dir={}", dir.display()))
             .arg(format!("--bind-ip={}", bind_ip))
             .args(args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("cannot start quick-serve");
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start quick-serve");
 
         let output = Arc::new(Mutex::new(String::new()));
         for stream in [
@@ -141,13 +136,42 @@ impl Server {
                 }
             });
         }
+        Server { backend: Backend::Process { child, output } }
+    }
 
-        Server { child, output, _settings: settings }
+    #[cfg(feature = "inspection")]
+    fn in_window(dir: &Path, bind_ip: &str, args: &[String]) -> Server {
+        let mut turn = crate::window_mode::take_turn();
+        turn.stop_all();
+        // What it prints from now on is this test's
+        let from = std::fs::metadata(turn.log_path()).map(|m| m.len()).unwrap_or(0);
+        turn.serve(dir, bind_ip, args);
+        Server { backend: Backend::Window { turn, from } }
+    }
+
+    #[cfg(not(feature = "inspection"))]
+    fn in_window(_: &Path, _: &str, _: &[String]) -> Server {
+        panic!("QUICK_SERVE_E2E=gui needs the window built to be driven: cargo test --features inspection --test e2e");
     }
 
     /// Everything the server printed so far
     pub fn output(&self) -> String {
-        self.output.lock().unwrap().clone()
+        match &self.backend {
+            Backend::Process { output, .. } => output.lock().unwrap().clone(),
+            #[cfg(feature = "inspection")]
+            Backend::Window { turn, from } => {
+                let log = std::fs::read(turn.log_path()).unwrap_or_default();
+                String::from_utf8_lossy(log.get(*from as usize..).unwrap_or_default()).into_owned()
+            }
+        }
+    }
+
+    fn exited(&mut self) -> Option<ExitStatus> {
+        match &mut self.backend {
+            Backend::Process { child, .. } => child.try_wait().ok().flatten(),
+            #[cfg(feature = "inspection")]
+            Backend::Window { turn, .. } => turn.exited(),
+        }
     }
 
     /// Waits until the output contains `text`; panics with the output if the
@@ -158,7 +182,7 @@ impl Server {
             if self.output().contains(text) {
                 return;
             }
-            if let Ok(Some(status)) = self.child.try_wait() {
+            if let Some(status) = self.exited() {
                 // Let the reader threads catch up
                 std::thread::sleep(Duration::from_millis(100));
                 panic!("quick-serve exited ({}) before printing {:?}:\n{}", status, text, self.output());
@@ -172,7 +196,7 @@ impl Server {
     pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = self.child.try_wait() {
+            if let Some(status) = self.exited() {
                 std::thread::sleep(Duration::from_millis(100));
                 return Some(status);
             }
@@ -184,8 +208,18 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.backend {
+            Backend::Process { child, .. } => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // After a failure, the next test cleans up instead: failing again
+            // here would abort the run
+            #[cfg(feature = "inspection")]
+            Backend::Window { turn, .. } if !std::thread::panicking() => turn.stop_all(),
+            #[cfg(feature = "inspection")]
+            Backend::Window { .. } => {}
+        }
     }
 }
 

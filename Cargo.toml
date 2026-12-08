@@ -99,6 +99,7 @@ tempfile = "3.27.0"
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
 nfs3_client = { version = "0.10", features = ["tokio"] }
+libc = "0.2"
 
 [profile.release]
 strip = true  # Automatically strip symbols from the binary.

@@ -210,13 +210,17 @@ without one, run it under `xvfb-run`):
 cargo test --features inspection --test window
 ```
 
-The end-to-end tests can also run with the servers in the window: each test then starts
-`quick-serve-gui` (which opens a window) instead of the headless binary. The few tests about the
-headless process itself (exit codes, `-n`, `-t`) are skipped. CI runs them too, under `xvfb-run`:
+The end-to-end tests can also run with the servers in the window: one `quick-serve-gui` window
+opens, and each test in turn sets it up through its widgets (folder, address, uploads, login, DHCP
+pool, boot file, ports) and switches its servers on, instead of starting the headless binary. The
+few tests about the headless process itself (exit codes, `-n`, `-t`) are skipped. CI runs them
+too, under `xvfb-run`:
 
 ```sh
-QUICK_SERVE_E2E=gui cargo test --test e2e -- --test-threads=4
+QUICK_SERVE_E2E=gui cargo test --features inspection --test e2e
 ```
+
+The window closes when the tests end; with `QUICK_SERVE_E2E_KEEP=1`, it stays open, to look around.
 
 ## Development
 

@@ -3,6 +3,8 @@
 //! tools, containers or privileges: everything happens on 127.0.0.1.
 
 mod harness;
+#[cfg(feature = "inspection")]
+mod window_mode;
 
 mod dhcp;
 mod ftp;
