@@ -1,93 +1,67 @@
-// #![allow(warnings)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
-#![cfg_attr(not(feature = "ui"), allow(dead_code))]
-
 
 use log::LevelFilter;
 use std::process::exit;
+use std::time::Duration;
 
-mod utils;
-use utils::logger::*;
-
-mod servers;
-use crate::servers::*;
-
-mod common;
-use crate::common::*;
+use quick_serve::utils::logger::*;
+use quick_serve::*;
 
 use clap::Parser;
 
-extern crate ctrlc;
-extern crate core;
-
-mod ui;
-use crate::ui::window::*;
+use quick_serve::ui::window::*;
 
 
 #[tokio::main]
 async fn main() {
     let cli_args = Cli::parse();
 
-    let mut log_level = LevelFilter::Info;
-    if cli_args.verbose > 0 {
-        log_level = LevelFilter::Debug;
-    }
-
-    let logger = Box::new(MyLogger::new(log_level));
-    // Clone the producer, so that we can pass it to the consumer inside the UI
-    #[cfg(feature = "ui")]
-    let logs = logger.logs.clone();
+    let log_level = MyLogger::level_for_verbosity(cli_args.verbose);
+    let logger = MyLogger::new(log_level, !cli_args.headless);
+    let logs = logger.logs.clone().unwrap_or_default();
+    log::set_boxed_logger(Box::new(logger)).unwrap();
+    log::set_max_level(LevelFilter::Trace);
 
     // Define the channel used to control the servers
     let channel: DefaultChannel<CommandMsg> = Default::default();
-
-    log::set_boxed_logger(logger).unwrap();
-    log::set_max_level(LevelFilter::Trace); // Set the maximum log level
-
-
-    ////////////////////////////////////////////////////////////////////////
     server_starter_receiver(&channel);
-
-    ////////////////////////////////////////////////////////////////////////
     setup_ctrlc_handler(channel.sender.clone());
 
-    ////////////////////////////////////////////////////////////////////////
-    // HEADLESS related code from here on
-    ////////////////////////////////////////////////////////////////////////
     if cli_args.headless {
+        // Blocks until it is time to exit, then exits
         server_starter_sender(&cli_args, &channel);
     }
-    ////////////////////////////////////////////////////////////////////////
-    // UI related code from here on
-    ////////////////////////////////////////////////////////////////////////
-    else {
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([900.0, 800.0]),
-                ..Default::default()
-        };
 
-        let _ = eframe::run_native(
-            "Quick-Serve",
-            options,
-            Box::new(|cc| {
-                cc.egui_ctx.set_theme(egui::Theme::Light);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Quick-Serve")
+        .with_app_id("quick-serve")
+        .with_inner_size([960.0, 760.0])
+        .with_min_inner_size([640.0, 520.0]);
+    match eframe::icon_data::from_png_bytes(include_bytes!("../media/icon.png")) {
+        Ok(icon) => viewport = viewport.with_icon(icon),
+        Err(e) => log::warn!("Cannot load the window icon: {}", e),
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        // Where the settings are kept, instead of the user's data folder
+        persistence_path: std::env::var_os("QUICK_SERVE_SETTINGS").map(Into::into),
+        ..Default::default()
+    };
 
-                let mut ui = UI::new(cc);
-                ui.logs = logs;
-
-                ui.channel.sender = channel.sender;
-                Ok(Box::new(ui))
-            }),
-        );
+    let sender = channel.sender.clone();
+    if let Err(e) = eframe::run_native(
+        "Quick-Serve",
+        options,
+        Box::new(move |cc| Ok(Box::new(UI::new(cc, sender, logs, &cli_args)))),
+    ) {
+        eprintln!("Failed to open the window: {}", e);
+        eprintln!("Use --headless to run without a window");
+        exit(1);
     }
 
-    // futures::future::join_all(spawned_runners).await;
+    // The window was closed: stop the servers and say what was served
+    stop_all(&channel.sender);
+    wait_until_stopped(Duration::from_secs(8));
+    log_summary();
     exit(0);
 }
-
-
-
-////////////////////////////////////////////////////////////////////////
-// TESTS
-
