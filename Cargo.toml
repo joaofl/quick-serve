@@ -86,7 +86,7 @@ zip = { version = "9.9.0", default-features = false }
 tray-icon = { version = "0.28.0", default-features = false, optional = true }
 nfs3_server = "0.12"
 dav-server = { version = "0.12", default-features = false, features = ["localfs"] }
-base64 = "0.22"
+base64 = "0.23"
 
 # The tray over D-Bus (StatusNotifierItem), without GTK
 [target.'cfg(target_os = "linux")'.dependencies]
