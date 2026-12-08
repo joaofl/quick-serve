@@ -250,7 +250,7 @@ impl NfsReadFileSystem for Mirror {
         stats.add_bytes_sent(data.len() as u64);
         if eof && !data.is_empty() {
             stats.add_transfer();
-            info!("Read /{} ({})", relative.display(), stats::human_bytes(len));
+            info!("Read {} ({})", shown(&relative), stats::human_bytes(len));
         }
         Ok((data.into(), eof))
     }
@@ -336,7 +336,7 @@ impl NfsFileSystem for Mirror {
         let relative = self.entry(dir, name).await?;
         tokio::fs::create_dir(self.root.join(&relative)).await.map_err(io_error)?;
         self.apply(&relative, &sattr3 { size: set_size3::None, ..attr }).await?;
-        info!("Created the folder /{}", relative.display());
+        info!("Created the folder {}", shown(&relative));
         Ok((self.id_of(&relative)?, self.attributes(&relative).await?))
     }
 
@@ -349,7 +349,7 @@ impl NfsFileSystem for Mirror {
         } else {
             tokio::fs::remove_file(&path).await.map_err(io_error)?;
         }
-        info!("Removed /{}", relative.display());
+        info!("Removed {}", shown(&relative));
         Ok(())
     }
 
@@ -363,7 +363,7 @@ impl NfsFileSystem for Mirror {
         if let Ok(mut ids) = self.ids.lock() {
             ids.moved(&from, &to);
         }
-        info!("Renamed /{} to /{}", from.display(), to.display());
+        info!("Renamed {} to {}", shown(&from), shown(&to));
         Ok(())
     }
 
@@ -395,9 +395,15 @@ impl NfsFileSystem for Mirror {
     }
 }
 
+/// A path in the folder as clients see it: `/a/b`, on Windows too
+fn shown(relative: &Path) -> String {
+    let path: String = relative.components().map(|c| format!("/{}", c.as_os_str().to_string_lossy())).collect();
+    if path.is_empty() { "/".to_string() } else { path }
+}
+
 fn created(relative: &Path) {
     stats::stats(&Protocol::Nfs).add_transfer();
-    info!("Created /{}", relative.display());
+    info!("Created {}", shown(relative));
 }
 
 /// The entries of a folder, from a cookie on
@@ -543,6 +549,12 @@ mod tests {
         assert_eq!(ids.path_of(other).unwrap(), Path::new("ab"), "only what was under a/ moved");
         assert_eq!(ids.id_of(Path::new("b/f.txt")), file);
         assert_eq!(ids.path_of(0), None);
+    }
+
+    #[test]
+    fn test_paths_are_shown_with_slashes() {
+        assert_eq!(shown(Path::new("")), "/");
+        assert_eq!(shown(&Path::new("logs").join("boot.log")), "/logs/boot.log");
     }
 
     #[test]
