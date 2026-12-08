@@ -144,13 +144,14 @@ mod tests {
     #[tokio::test]
     async fn test_directory_listing_escapes_and_sorts() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("b<script>.txt"), b"x").unwrap();
+        // Characters every system allows in a name, but HTML does not in text
+        std::fs::write(dir.path().join("b&c's.txt"), b"x").unwrap();
         std::fs::write(dir.path().join("A file.bin"), b"xy").unwrap();
         std::fs::create_dir(dir.path().join("zdir")).unwrap();
 
         let html = directory_listing(dir.path(), "/sub/", false).await.unwrap();
-        assert!(html.contains("b&lt;script&gt;.txt"));
-        assert!(!html.contains("b<script>"));
+        assert!(html.contains("b&amp;c&#39;s.txt"));
+        assert!(!html.contains("b&c's"));
         assert!(html.contains("href=\"A%20file.bin\""));
         assert!(html.contains("href=\"../\""));
         // Directories are listed before files

@@ -232,6 +232,8 @@ fn tftp_get_with_options(port: u16, file: &str, blksize: usize, windowsize: u16)
         socket.send_to(&p, server).unwrap();
     };
     ack(0);
+    // The server may offer smaller blocks than asked for
+    let blksize: usize = accepted.iter().find(|(n, _)| n == "blksize").map_or(blksize, |(_, v)| v.parse().unwrap());
 
     let mut data = Vec::new();
     let mut expected: u16 = 1;
