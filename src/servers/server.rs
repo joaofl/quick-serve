@@ -1,13 +1,31 @@
-use log::{debug, info, error};
-use tokio::sync::broadcast;
-use tokio::time::sleep;
+//! Protocols, the server controller and the headless driver.
+//!
+//! Servers are controlled with [`CommandMsg`]s sent on a broadcast channel,
+//! by the UI, the command line and the Ctrl+C handler alike. A single
+//! controller task (see [`server_starter_receiver`]) owns the running servers:
+//! for each protocol it spawns its `serve()` function, and stops it by
+//! resolving the shutdown future that `serve()` was given.
+
+use log::{debug, info, warn, error};
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::process::exit;
 use std::str::FromStr;
-use std::time::Duration;
-use std::{path::PathBuf, sync::Arc};
-use std::net::IpAddr;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
-use crate::{Cli, CommandMsg, DefaultChannel, FTPRunner, HTTPRunner, TFTPRunner, DHCPRunner, QuickServeError, QuickServeResult};
+use crate::servers::{dhcp, ftp, http, tftp};
+use crate::servers::stats::{self, ServerState};
+use crate::utils::{net, validation};
+use crate::{Cli, CommandMsg, DefaultChannel, QuickServeError, QuickServeResult};
+
+/// How long a server may take to shut down before it is aborted
+const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 
 
 #[derive(Debug, Default, PartialEq, Eq, Hash, Clone)]
@@ -19,7 +37,7 @@ pub enum Protocol {
     Tftp,
 }
 
-pub const PROTOCOL_LIST: [&'static Protocol; 4] = [&Protocol::Http, &Protocol::Tftp, &Protocol::Ftp, &Protocol::Dhcp];
+pub const PROTOCOL_LIST: [&Protocol; 4] = [&Protocol::Http, &Protocol::Tftp, &Protocol::Ftp, &Protocol::Dhcp];
 
 impl Protocol {
     /// Returns the protocol name as a string
@@ -32,6 +50,41 @@ impl Protocol {
         }
     }
     
+    /// Returns the protocol name for display, e.g. `HTTP`
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Protocol::Dhcp => "DHCP",
+            Protocol::Ftp  => "FTP",
+            Protocol::Http => "HTTP",
+            Protocol::Tftp => "TFTP",
+        }
+    }
+
+    /// A stable index, used to look up per-protocol state
+    pub fn index(&self) -> usize {
+        match self {
+            Protocol::Http => 0,
+            Protocol::Tftp => 1,
+            Protocol::Ftp  => 2,
+            Protocol::Dhcp => 3,
+        }
+    }
+
+    /// Returns the address clients use to reach this server
+    ///
+    /// For file-serving protocols this is a URL (`http://10.0.0.2:8080/`);
+    /// DHCP has no URL, so the plain `host:port` is returned.
+    pub fn url(&self, host: &IpAddr, port: u16) -> String {
+        let host = match host {
+            IpAddr::V6(v6) => format!("[{}]", v6),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+        match self {
+            Protocol::Dhcp => format!("{}:{}/udp", host, port),
+            _ => format!("{}://{}:{}/", self.to_string(), host, port),
+        }
+    }
+
     /// Returns the default port for the protocol
     pub fn get_default_port(&self) -> u16 {
         match self {
@@ -43,239 +96,348 @@ impl Protocol {
     }
 }
 
-/// Message used for internal server communication
-#[derive(Default, Clone, Debug)]
-pub struct Message {
-    /// Whether to connect (true) or disconnect (false)
-    pub connect: bool,
+/// What a server needs to run, validated
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    /// Absolute path of the directory to serve
+    pub path: PathBuf,
+    pub bind_ip: IpAddr,
+    pub port: u16,
+    /// Let clients upload files
+    pub allow_upload: bool,
+    /// First and last address the DHCP server hands out
+    pub dhcp_range: Option<(Ipv4Addr, Ipv4Addr)>,
 }
 
-/// Represents a server instance with its configuration
-pub struct Server {
-    /// Broadcast sender for control messages
-    pub sender: broadcast::Sender<Message>,
-    /// The protocol this server handles
-    pub protocol: Protocol,
-    /// Path to serve files from
-    pub path: Arc<PathBuf>,
-    /// IP address to bind to
-    pub bind_address: IpAddr,
-    /// Port to listen on
-    pub port: u16
-}
-
-impl Default for Server {
-    fn default() -> Self {
-        Server {
-            sender: broadcast::channel(10).0,
-            protocol: Protocol::default(),
-            path: Arc::new(PathBuf::default()),
-            bind_address: IpAddr::from_str("127.0.0.1").unwrap(),
-            port: 0,
+/// Parses a DHCP range: `100-150` (host numbers in the server's /24) or
+/// `10.0.0.100-10.0.0.150`. The range must be in the server's /24.
+pub fn parse_dhcp_range(range: &str, server_ip: Ipv4Addr) -> QuickServeResult<(Ipv4Addr, Ipv4Addr)> {
+    let invalid = || QuickServeError::validation(format!(
+        "Invalid DHCP range '{}': use FIRST-LAST, e.g. 100-150 or 10.0.0.100-10.0.0.150", range
+    ));
+    let (first, last) = range.trim().split_once('-').ok_or_else(invalid)?;
+    let o = server_ip.octets();
+    let parse = |s: &str| -> QuickServeResult<Ipv4Addr> {
+        let s = s.trim();
+        if let Ok(host) = s.parse::<u8>() {
+            return Ok(Ipv4Addr::new(o[0], o[1], o[2], host));
         }
+        s.parse::<Ipv4Addr>().map_err(|_| invalid())
+    };
+    let (first, last) = (parse(first)?, parse(last)?);
+
+    if first.octets()[..3] != o[..3] || last.octets()[..3] != o[..3] {
+        return Err(QuickServeError::validation(format!(
+            "DHCP range {}-{} must be in the subnet of {} ({}.{}.{}.0/24)", first, last, server_ip, o[0], o[1], o[2]
+        )));
+    }
+    if u32::from(first) > u32::from(last) {
+        return Err(invalid());
+    }
+    Ok((first, last))
+}
+
+/// Resolves when the server must stop
+pub struct Shutdown(oneshot::Receiver<()>);
+
+impl Future for Shutdown {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        // A dropped sender also means "stop"
+        std::pin::Pin::new(&mut self.0).poll(cx).map(|_| ())
     }
 }
 
-impl Server {
-    /// Starts the server by sending a connect message
-    ///
-    /// # Returns
-    /// * `Ok(())` if the message was sent successfully
-    /// * `Err(QuickServeError)` if sending the message failed
-    pub fn start(&self) -> QuickServeResult<()> {
-        info!("Starting {} server bind to {}:{}", self.protocol.to_string(), self.bind_address, self.port);
-        info!("Serving {}", self.path.to_string_lossy());
-
-        let s = Message{connect: true};
-        self.sender.send(s)
-            .map_err(|err| QuickServeError::server_lifecycle(format!("Error sending start message: {:?}", err)))?;
-        Ok(())
-    }
-
-    /// Stops the server by sending disconnect messages
-    ///
-    /// Sends two disconnect messages to ensure both the inner loop and runner exit.
-    ///
-    /// # Returns
-    /// * `Ok(())` if the messages were sent successfully
-    /// * `Err(QuickServeError)` if sending messages failed
-    pub fn stop(&self) -> QuickServeResult<()> {
-        // Stop the serving loop to exit the application. 
-        // Mostly required by the headless version (single sessions).
-
-        info!("Stopping {} server", self.protocol.to_string());
-        
-        // First stop and to then stop
-        let m = Message {connect: false};
-
-        // Send twice. Once to make sure the server is stopped (inner loop)
-        // and the second to ensure runner exits.
-        self.sender.send(m.clone())
-            .map_err(|err| QuickServeError::server_lifecycle(format!("Error sending first stop message: {:?}", err)))?;
-        
-        self.sender.send(m)
-            .map_err(|err| QuickServeError::server_lifecycle(format!("Error sending second stop message: {:?}", err)))?;
-        
-        info!("{} server stopped", self.protocol.to_string());
-        Ok(())
+impl Shutdown {
+    /// Creates a shutdown future and the handle that triggers it
+    pub fn new() -> (oneshot::Sender<()>, Shutdown) {
+        let (tx, rx) = oneshot::channel();
+        (tx, Shutdown(rx))
     }
 }
 
+/// Validates a start command and turns it into a [`ServeConfig`]
+pub fn prepare(msg: &CommandMsg) -> QuickServeResult<ServeConfig> {
+    validation::validate_ip_port(&msg.bind_ip, msg.port)?;
+    let bind_ip = IpAddr::from_str(msg.bind_ip.trim())
+        .map_err(|e| QuickServeError::validation(format!("Invalid IP address '{}': {}", msg.bind_ip, e)))?;
 
+    // Serve an absolute path, so that logs and URLs are unambiguous
+    let path = std::path::absolute(msg.path.trim()).unwrap_or_else(|_| PathBuf::from(msg.path.trim()));
 
-/// Starts receiver tasks for all protocols
-///
-/// Spawns one async task per protocol that listens for start/stop commands
-/// and manages the lifecycle of each server.
-///
-/// # Arguments
-/// * `channel` - The broadcast channel for sending commands to servers
-pub fn server_starter_receiver(channel: &DefaultChannel<CommandMsg>) {
-    ////////////////////////////////////////////////////////////////////////
-    // Spawn one thread per protocol and start waiting for command
-    // to start or stop each server
-    ////////////////////////////////////////////////////////////////////////
-    for protocol in PROTOCOL_LIST {
-        let mut rcv = channel.sender.subscribe();
-        debug!("Spawning receiver for {}", protocol.to_string());
-        tokio::spawn(async move {
-            loop {
-                debug!(" {} started waiting for messages", protocol.to_string());
-                let msg = rcv.recv().await.expect("Failed to receive message");
-                if msg.protocol != *protocol {
-                    debug!("\"Not my business...\" said the {}", protocol.to_string());
-                    continue;
-                }
-
-                if msg.start == true {
-                    let server = match msg.protocol {
-                        Protocol::Http => {
-                            <Server as HTTPRunner>::new(msg.path.clone().into(), msg.bind_ip.clone(), msg.port)
-                        },
-                        Protocol::Ftp => {
-                            <Server as FTPRunner>::new(msg.path.clone().into(), msg.bind_ip.clone(), msg.port)
-                        },
-                        Protocol::Tftp => {
-                            <Server as TFTPRunner>::new(msg.path.clone().into(), msg.bind_ip.clone(), msg.port)
-                        },
-                        Protocol::Dhcp => {
-                            <Server as DHCPRunner>::new(msg.path.clone().into(), msg.bind_ip.clone(), msg.port)
-                        },
-                    };
-
-                    let server = match server {
-                        Ok(s) => s,
-                        Err(e) => {
-                            error!("Failed to create {} server: {}", msg.protocol.to_string(), e);
-                            continue;
-                        }
-                    };
-
-                    // Small delay to ensure the server's internal receiver is ready
-                    // This is necessary because the server spawns async tasks that need to subscribe
-                    sleep(Duration::from_millis(10)).await;
-                    
-                    if let Err(e) = server.start() {
-                        error!("Failed to start {} server: {}", msg.protocol.to_string(), e);
-                        continue;
-                    }
-                    info!("Started {} server", msg.protocol.to_string());
-
-                    // Once started, wait for termination
-                    match rcv.recv().await {
-                        Ok(_msg) => {
-                            if let Err(e) = server.stop() {
-                                error!("Failed to stop {} server: {}", msg.protocol.to_string(), e);
-                            } else {
-                                info!("{} server stopped", msg.protocol.to_string());
-                            }
-                        }
-                        Err(e) => {
-                            error!("Failed to receive stop message for {} server: {}", msg.protocol.to_string(), e);
-                            // Try to stop the server anyway
-                            if let Err(stop_err) = server.stop() {
-                                error!("Failed to stop {} server after receive error: {}", msg.protocol.to_string(), stop_err);
-                            }
-                        }
-                    }
+    let mut dhcp_range = None;
+    match msg.protocol {
+        // DHCP serves no files, but identifies itself with its address and
+        // hands out addresses in its subnet, so it needs a concrete IPv4
+        Protocol::Dhcp => match bind_ip {
+            IpAddr::V4(v4) if !v4.is_unspecified() => {
+                if !msg.dhcp_range.trim().is_empty() {
+                    dhcp_range = Some(parse_dhcp_range(&msg.dhcp_range, v4)?);
                 }
             }
+            _ => return Err(QuickServeError::validation(format!(
+                "DHCP needs the IPv4 address of the interface to serve on, not {}", bind_ip
+            ))),
+        },
+        _ => validation::validate_path(&path)?,
+    }
+
+    Ok(ServeConfig { path, bind_ip, port: msg.port, allow_upload: msg.allow_upload, dhcp_range })
+}
+
+/// Runs the server of a protocol until `shutdown` resolves
+pub async fn serve(protocol: &Protocol, config: ServeConfig, shutdown: Shutdown) -> QuickServeResult<()> {
+    match protocol {
+        Protocol::Http => http::serve(config, shutdown).await,
+        Protocol::Ftp => ftp::serve(config, shutdown).await,
+        Protocol::Tftp => tftp::serve(config, shutdown).await,
+        Protocol::Dhcp => dhcp::serve(config, shutdown).await,
+    }
+}
+
+/// Wraps a bind failure in a helpful error
+pub fn bind_error(protocol: &Protocol, addr: impl std::fmt::Display, port: u16, e: std::io::Error) -> QuickServeError {
+    let hint = if e.kind() == std::io::ErrorKind::PermissionDenied && port < 1024 {
+        " (ports below 1024 usually need root/administrator rights)"
+    } else {
+        ""
+    };
+    QuickServeError::Network(format!("{} cannot bind {}: {}{}", protocol.display_name(), addr, e, hint))
+}
+
+
+struct Running {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+/// Starts the controller task, which starts and stops servers as commands
+/// arrive on `channel`
+pub fn server_starter_receiver(channel: &DefaultChannel<CommandMsg>) {
+    let mut rcv = channel.sender.subscribe();
+
+    tokio::spawn(async move {
+        debug!("Server controller started");
+        let mut running: HashMap<Protocol, Running> = HashMap::new();
+
+        loop {
+            let msg = match rcv.recv().await {
+                Ok(msg) => msg,
+                Err(RecvError::Lagged(n)) => {
+                    warn!("Server controller skipped {} commands", n);
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            };
+            let protocol = msg.protocol.clone();
+            let st = stats::stats(&protocol);
+
+            // Forget servers that already ended on their own (e.g. failed)
+            running.retain(|_, r| !r.task.is_finished());
+
+            if msg.start {
+                if running.contains_key(&protocol) {
+                    warn!("{} server is already running; stop it before starting it again", protocol.display_name());
+                    continue;
+                }
+                st.mark_starting();
+
+                let config = match prepare(&msg) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!("Cannot start {} server: {}", protocol.display_name(), e);
+                        st.mark_failed(e.to_string());
+                        continue;
+                    }
+                };
+
+                info!("Starting {} server on {}:{}{}", protocol.display_name(), config.bind_ip, config.port,
+                    match protocol {
+                        Protocol::Dhcp => String::new(),
+                        _ if config.allow_upload => format!(", serving {} (uploads allowed)", config.path.display()),
+                        _ => format!(", serving {}", config.path.display()),
+                    });
+
+                let (stop, shutdown) = Shutdown::new();
+                let p = protocol.clone();
+                let task = tokio::spawn(async move {
+                    match serve(&p, config, shutdown).await {
+                        Ok(()) => {
+                            stats::stats(&p).mark_stopped();
+                            info!("{} server stopped", p.display_name());
+                        }
+                        Err(e) => {
+                            error!("{} server failed: {}", p.display_name(), e);
+                            stats::stats(&p).mark_failed(e.to_string());
+                        }
+                    }
+                });
+                running.insert(protocol, Running { stop, task });
+            } else if let Some(r) = running.remove(&protocol) {
+                debug!("Stopping {} server", protocol.display_name());
+                let _ = r.stop.send(());
+                // Wait until it let go of its port, so it can be started again
+                let abort = r.task.abort_handle();
+                if tokio::time::timeout(STOP_TIMEOUT, r.task).await.is_err() {
+                    warn!("{} server did not stop in time; aborting it", protocol.display_name());
+                    abort.abort();
+                    st.mark_stopped();
+                }
+            } else {
+                st.mark_stopped();
+            }
+        }
+    });
+}
+
+
+/// Logs the addresses clients can use to reach a server
+///
+/// When bound to all interfaces (`0.0.0.0` or `::`), one address per local
+/// interface is listed.
+pub fn log_reachable_urls(protocol: &Protocol, bind_ip: &str, port: u16) {
+    for host in net::reachable_hosts(bind_ip) {
+        info!("{} available at {}", protocol.display_name(), protocol.url(&host, port));
+    }
+}
+
+/// Prints a summary of what was served, per protocol
+pub fn log_summary() {
+    let mut any = false;
+    for p in PROTOCOL_LIST {
+        let s = stats::stats(p).snapshot();
+        if s.requests == 0 && s.transfers == 0 {
+            continue;
+        }
+        any = true;
+        info!(
+            "Summary {}: {} requests, {} files, {} sent, {} received",
+            p.display_name(), s.requests, s.transfers,
+            stats::human_bytes(s.bytes_sent), stats::human_bytes(s.bytes_received),
+        );
+    }
+    if !any {
+        info!("Summary: nothing was served");
+    }
+}
+
+/// Sends a stop command to every protocol
+pub fn stop_all(sender: &broadcast::Sender<CommandMsg>) {
+    for protocol in PROTOCOL_LIST {
+        let _ = sender.send(CommandMsg {
+            start: false,
+            protocol: (*protocol).clone(),
+            ..Default::default()
         });
+    }
+}
+
+/// Waits until no server is running or starting, up to `timeout`
+pub fn wait_until_stopped(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let busy = PROTOCOL_LIST.iter().any(|p| {
+            matches!(stats::stats(p).state(), ServerState::Running | ServerState::Starting)
+        });
+        if !busy {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 
 /// Processes CLI arguments and sends start commands for requested servers
 ///
-/// Validates the bind address and path, then sends start messages for each
-/// server protocol specified in the command-line arguments. Blocks indefinitely
-/// waiting for the Ctrl+C handler to terminate the process.
+/// Then it waits until one of these happens:
+/// - a server fails to start (exit code 1)
+/// - `--timeout` seconds have passed
+/// - `--max-transfers` files have been transferred
+/// - Ctrl+C (handled by the Ctrl+C handler)
 ///
 /// # Arguments
 /// * `cli_args` - Parsed command-line arguments
 /// * `channel` - The broadcast channel for sending commands to servers
 pub fn server_starter_sender(cli_args: &Cli, channel: &DefaultChannel<CommandMsg>) {
-    // Read and validate the bind address
-    let bind_ip = &cli_args.bind_ip;
-    let path = &cli_args.serve_dir;
+    info!("Press Ctrl+C to exit.");
+    let requested: Vec<(Protocol, u16)> = [
+        (Protocol::Http, cli_args.http),
+        (Protocol::Ftp, cli_args.ftp),
+        (Protocol::Tftp, cli_args.tftp),
+        (Protocol::Dhcp, cli_args.dhcp),
+    ]
+    .into_iter()
+    .filter_map(|(p, port)| port.map(|port| (p, port as u16)))
+    .collect();
 
-    let mut count = 0u8;
-
-    let mut cmd = CommandMsg {
-        start: true,
-        bind_ip: bind_ip.to_string(),
-        path: path.to_string(),
-        ..Default::default()
-    };
-
-    // Check for each server invoked from the command line, and send 
-    // messages accordingly to start each
-    if cli_args.http.is_some() {
-        cmd.protocol = Protocol::Http;
-        cmd.port = cli_args.http.unwrap() as u16;
-        if let Err(e) = channel.sender.send(cmd.clone()) {
-            error!("Failed to send HTTP start command: {}", e);
-        }
-        count += 1;
-    }
-
-    if cli_args.ftp.is_some() {
-        cmd.protocol = Protocol::Ftp;
-        cmd.port = cli_args.ftp.unwrap() as u16;
-        if let Err(e) = channel.sender.send(cmd.clone()) {
-            error!("Failed to send FTP start command: {}", e);
-        }
-        count += 1;
-    }
-
-    if cli_args.tftp.is_some() {
-        cmd.protocol = Protocol::Tftp;
-        cmd.port = cli_args.tftp.unwrap() as u16;
-        if let Err(e) = channel.sender.send(cmd.clone()) {
-            error!("Failed to send TFTP start command: {}", e);
-        }
-        count += 1;
-    }
-
-    if cli_args.dhcp.is_some() {
-        cmd.protocol = Protocol::Dhcp;
-        cmd.port = cli_args.dhcp.unwrap() as u16;
-        if let Err(e) = channel.sender.send(cmd.clone()) {
-            error!("Failed to send DHCP start command: {}", e);
-        }
-        count += 1;
-    }
-
-    if count == 0 {
+    if requested.is_empty() {
         println!("No server specified. Use -h for help");
         exit(2);
     }
-    else {
-        // Wait indefinitely for signals (Ctrl+C handler will terminate the process)
-        // This is more efficient than busy-waiting with sleep
-        info!("All servers started. Waiting for shutdown signal...");
-        std::thread::park();
+
+    for (protocol, port) in &requested {
+        // Mark it now, so the loop below doesn't see the initial "Stopped"
+        stats::stats(protocol).mark_starting();
+        let cmd = CommandMsg {
+            start: true,
+            protocol: protocol.clone(),
+            port: *port,
+            bind_ip: cli_args.bind_ip(),
+            path: cli_args.serve_dir(),
+            allow_upload: cli_args.upload,
+            dhcp_range: cli_args.dhcp_range.clone().unwrap_or_default(),
+        };
+        if let Err(e) = channel.sender.send(cmd) {
+            error!("Failed to send {} start command: {}", protocol.display_name(), e);
+        }
     }
+
+    let started_at = Instant::now();
+    let timeout = cli_args.timeout.map(Duration::from_secs);
+    let mut announced = false;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Fail loudly if any of the requested servers could not start or died
+        if requested.iter().any(|(p, _)| stats::stats(p).state() == ServerState::Failed) {
+            stop_all(&channel.sender);
+            wait_until_stopped(STOP_TIMEOUT);
+            exit(1);
+        }
+
+        if !announced && requested.iter().all(|(p, _)| stats::stats(p).state() == ServerState::Running) {
+            announced = true;
+            for (p, port) in &requested {
+                log_reachable_urls(p, &cli_args.bind_ip(), *port);
+            }
+            match (timeout, cli_args.max_transfers) {
+                (Some(t), Some(n)) => info!("Exiting after {} or {} transferred files, whichever comes first", stats::human_duration(t), n),
+                (Some(t), None) => info!("Exiting after {}", stats::human_duration(t)),
+                (None, Some(n)) => info!("Exiting after {} transferred files", n),
+                (None, None) => {}
+            }
+        }
+
+        if let Some(t) = timeout {
+            if started_at.elapsed() >= t {
+                info!("Timeout of {} reached", stats::human_duration(t));
+                break;
+            }
+        }
+
+        if let Some(n) = cli_args.max_transfers {
+            if stats::totals().transfers >= n {
+                info!("{} files transferred", n);
+                break;
+            }
+        }
+    }
+
+    stop_all(&channel.sender);
+    wait_until_stopped(STOP_TIMEOUT);
+    log_summary();
+    exit(0);
 }
 
 #[cfg(test)]
@@ -319,7 +481,7 @@ mod tests {
         let all = [Protocol::Http, Protocol::Ftp, Protocol::Tftp, Protocol::Dhcp];
         for variant in &all {
             assert!(
-                PROTOCOL_LIST.iter().any(|p| *p == variant),
+                PROTOCOL_LIST.contains(&variant),
                 "Protocol {:?} missing from PROTOCOL_LIST", variant
             );
         }
@@ -344,91 +506,110 @@ mod tests {
         }
     }
 
-    // ── Server::start / Server::stop messaging ────────────────────────────────
 
-    #[test]
-    fn test_start_sends_connect_true() {
-        let server = Server::default();
-        let mut rx = server.sender.subscribe();
+    // ── prepare ───────────────────────────────────────────────────────────────
 
-        server.start().expect("start should succeed");
-
-        let msg = rx.try_recv().expect("should have received a message after start");
-        assert!(msg.connect, "start() should send connect=true");
+    fn cmd(protocol: Protocol, ip: &str, port: u16, path: &str) -> CommandMsg {
+        CommandMsg { start: true, protocol, bind_ip: ip.into(), port, path: path.into(), ..Default::default() }
     }
 
     #[test]
-    fn test_stop_sends_two_connect_false_messages() {
-        let server = Server::default();
-        let mut rx = server.sender.subscribe();
-
-        server.stop().expect("stop should succeed");
-
-        let msg1 = rx.try_recv().expect("should have received first stop message");
-        let msg2 = rx.try_recv().expect("should have received second stop message");
-        assert!(!msg1.connect, "first stop message should have connect=false");
-        assert!(!msg2.connect, "second stop message should have connect=false");
-        assert!(rx.try_recv().is_err(), "stop() should send exactly 2 messages");
+    fn test_parse_dhcp_range() {
+        let server = Ipv4Addr::new(10, 0, 0, 1);
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        assert_eq!(parse_dhcp_range("100-150", server).unwrap(), (ip("10.0.0.100"), ip("10.0.0.150")));
+        assert_eq!(parse_dhcp_range(" 10.0.0.20 - 10.0.0.30 ", server).unwrap(), (ip("10.0.0.20"), ip("10.0.0.30")));
+        assert!(parse_dhcp_range("150-100", server).is_err());
+        assert!(parse_dhcp_range("100", server).is_err());
+        assert!(parse_dhcp_range("100-300", server).is_err());
+        let err = parse_dhcp_range("10.0.1.5-10.0.1.9", server).unwrap_err();
+        assert!(err.to_string().contains("must be in the subnet"), "{}", err);
     }
 
     #[test]
-    fn test_start_then_stop_message_sequence() {
-        let server = Server::default();
-        let mut rx = server.sender.subscribe();
-
-        server.start().unwrap();
-        server.stop().unwrap();
-
-        let msgs: Vec<_> = (0..3).filter_map(|_| rx.try_recv().ok()).collect();
-        assert_eq!(msgs.len(), 3, "expected 1 start + 2 stop messages");
-        assert!(msgs[0].connect,  "first message should be connect=true (start)");
-        assert!(!msgs[1].connect, "second message should be connect=false (stop 1)");
-        assert!(!msgs[2].connect, "third message should be connect=false (stop 2)");
+    fn test_prepare_validates_dhcp_range() {
+        let mut msg = cmd(Protocol::Dhcp, "10.0.0.1", 6767, "");
+        msg.dhcp_range = "bogus".into();
+        assert!(prepare(&msg).is_err());
+        msg.dhcp_range = "50-60".into();
+        assert_eq!(prepare(&msg).unwrap().dhcp_range.unwrap().0, Ipv4Addr::new(10, 0, 0, 50));
     }
 
     #[test]
-    fn test_start_fails_without_receiver() {
-        // A sender with no active subscribers returns an error on send.
-        let (tx, _rx) = broadcast::channel::<Message>(10);
-        // Drop _rx immediately so there are no subscribers
-        drop(_rx);
-
-        let server = Server {
-            sender: tx,
-            ..Server::default()
-        };
-
-        let result = server.start();
-        assert!(result.is_err(), "start() with no receivers should fail");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("Error sending start message"), "unexpected error: {}", err);
+    fn test_prepare_makes_path_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = prepare(&cmd(Protocol::Http, "127.0.0.1", 8080, dir.path().to_str().unwrap())).unwrap();
+        assert!(cfg.path.is_absolute());
+        assert_eq!(cfg.port, 8080);
     }
 
     #[test]
-    fn test_stop_fails_without_receiver() {
-        let (tx, _rx) = broadcast::channel::<Message>(10);
-        drop(_rx);
-
-        let server = Server {
-            sender: tx,
-            ..Server::default()
-        };
-
-        let result = server.stop();
-        assert!(result.is_err(), "stop() with no receivers should fail");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("Error sending first stop message"), "unexpected error: {}", err);
+    fn test_prepare_rejects_missing_dir() {
+        let err = prepare(&cmd(Protocol::Tftp, "127.0.0.1", 6969, "/does/not/exist")).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{}", err);
     }
 
     #[test]
-    fn test_multiple_subscribers_all_receive_start() {
-        let server = Server::default();
-        let mut rx1 = server.sender.subscribe();
-        let mut rx2 = server.sender.subscribe();
+    fn test_prepare_dhcp_needs_concrete_ipv4() {
+        assert!(prepare(&cmd(Protocol::Dhcp, "0.0.0.0", 6767, "")).is_err());
+        assert!(prepare(&cmd(Protocol::Dhcp, "::1", 6767, "")).is_err());
+        // DHCP serves no files, so the path is not checked
+        assert!(prepare(&cmd(Protocol::Dhcp, "10.0.0.1", 6767, "/does/not/exist")).is_ok());
+    }
 
-        server.start().unwrap();
+    // ── controller ────────────────────────────────────────────────────────────
 
-        assert!(rx1.try_recv().expect("rx1 should receive").connect);
-        assert!(rx2.try_recv().expect("rx2 should receive").connect);
+    async fn wait_for_state(p: &Protocol, want: ServerState) -> ServerState {
+        for _ in 0..200 {
+            let s = stats::stats(p).state();
+            if s == want {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stats::stats(p).state()
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// One test for all controller scenarios: they share the global stats
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_controller_lifecycle() {
+        let channel: DefaultChannel<CommandMsg> = Default::default();
+        server_starter_receiver(&channel);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let (http_port, ftp_port) = (free_port(), free_port());
+
+        // Starting a second server must not stop the first one
+        channel.sender.send(cmd(Protocol::Http, "127.0.0.1", http_port, path)).unwrap();
+        assert_eq!(wait_for_state(&Protocol::Http, ServerState::Running).await, ServerState::Running);
+        channel.sender.send(cmd(Protocol::Ftp, "127.0.0.1", ftp_port, path)).unwrap();
+        assert_eq!(wait_for_state(&Protocol::Ftp, ServerState::Running).await, ServerState::Running);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stats::stats(&Protocol::Http).state(), ServerState::Running);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", http_port)).is_ok());
+
+        // Stopping releases the port, so the server can be started again at once
+        stop_all(&channel.sender);
+        assert_eq!(wait_for_state(&Protocol::Http, ServerState::Stopped).await, ServerState::Stopped);
+        assert_eq!(wait_for_state(&Protocol::Ftp, ServerState::Stopped).await, ServerState::Stopped);
+        channel.sender.send(cmd(Protocol::Http, "127.0.0.1", http_port, path)).unwrap();
+        assert_eq!(wait_for_state(&Protocol::Http, ServerState::Running).await, ServerState::Running);
+        stop_all(&channel.sender);
+        assert_eq!(wait_for_state(&Protocol::Http, ServerState::Stopped).await, ServerState::Stopped);
+
+        // A port in use is reported as a failure, with the reason
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = blocker.local_addr().unwrap().port();
+        channel.sender.send(cmd(Protocol::Http, "127.0.0.1", busy, path)).unwrap();
+        assert_eq!(wait_for_state(&Protocol::Http, ServerState::Failed).await, ServerState::Failed);
+        assert!(stats::stats(&Protocol::Http).error().unwrap().contains("cannot bind"));
+
+        // An invalid command fails without starting anything
+        channel.sender.send(cmd(Protocol::Tftp, "127.0.0.1", 6969, "/does/not/exist")).unwrap();
+        assert_eq!(wait_for_state(&Protocol::Tftp, ServerState::Failed).await, ServerState::Failed);
     }
 }

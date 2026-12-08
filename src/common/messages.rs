@@ -5,14 +5,18 @@
 use crate::servers::server::Protocol;
 use tokio::sync::broadcast::{channel, Receiver, Sender};
 
+/// A command to start or stop the server of a protocol
 #[derive(Clone, Debug, Default)]
 pub struct CommandMsg {
-    pub start: bool, 
+    pub start: bool,
     pub port: u16,
-    // pub protocol: String,
     pub protocol: Protocol,
     pub bind_ip: String,
     pub path: String,
+    /// Let clients upload files (HTTP PUT, FTP STOR, TFTP WRQ)
+    pub allow_upload: bool,
+    /// DHCP addresses to hand out, `FIRST-LAST`; empty for the default
+    pub dhcp_range: String,
 }
 
 impl CommandMsg {

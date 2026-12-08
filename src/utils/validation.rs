@@ -4,7 +4,7 @@ use crate::common::QuickServeError;
 
 /// Validates an IP address and port combination
 ///
-/// Checks for empty IPs, invalid formats, and privileged ports.
+/// Checks for empty IPs, invalid formats and port 0.
 /// Allows binding to 0.0.0.0 for listening on all interfaces.
 ///
 /// # Arguments
@@ -28,9 +28,9 @@ pub fn validate_ip_port(ip: &str, port: u16) -> Result<(), QuickServeError> {
         return Err(QuickServeError::validation("Port cannot be 0"));
     }
 
-    if port < 1024 && port != 80 && port != 443 {
-        return Err(QuickServeError::validation("Ports below 1024 require root privileges"));
-    }
+    // Ports below 1024 are not rejected: with the needed rights (e.g. root),
+    // serving TFTP on 69 or DHCP on 67 is legitimate. If the rights are
+    // missing, binding fails with an explanation.
 
     let addr = format!("{}:{}", ip, port);
 
@@ -45,25 +45,6 @@ pub fn validate_ip_port(ip: &str, port: u16) -> Result<(), QuickServeError> {
         Err(e) => Err(QuickServeError::validation(format!("Invalid IP:PORT format: {}", e))),
     }
 }
-
-/// Ensures a path ends with a trailing slash
-///
-/// # Arguments
-/// * `path` - The path to process
-///
-/// # Returns
-/// A PathBuf with a guaranteed trailing slash
-pub fn ensure_trailing_slash(path: &PathBuf) -> PathBuf {
-    if !path.ends_with("/") { 
-        let mut p = path.clone().into_os_string();
-        p.push("/"); 
-        return p.into();
-    }
-    else {
-        return path.into();
-    }
-}
-
 
 /// Validates a directory path for serving
 ///
@@ -161,15 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_trailing_slash() {
-        let result = ensure_trailing_slash(&PathBuf::from("/tmp"));
-        assert_eq!(result, PathBuf::from("/tmp/"));
-
-        let result = ensure_trailing_slash(&PathBuf::from("/tmp/"));
-        assert_eq!(result, PathBuf::from("/tmp/"));
-    }
-
-    #[test]
     fn test_invalid_ip_port_format() {
         let result = validate_ip_port("invalid ip here", 8080);
         assert!(result.is_err(), "Expected Err, got {:?}", result);
@@ -209,20 +181,12 @@ mod tests {
     }
 
     #[test]
-    fn test_privileged_port_warning() {
-        let result = validate_ip_port("127.0.0.1", 22);
-        assert!(result.is_err());
-        assert!(result.err().unwrap().to_string().contains("root privileges"));
-    }
-
-    #[test]
-    fn test_allow_standard_ports() {
-        // Port 80 and 443 should be allowed even though < 1024
-        let result = validate_ip_port("127.0.0.1", 80);
-        assert!(result.is_ok(), "Port 80 should be allowed");
-        
-        let result = validate_ip_port("127.0.0.1", 443);
-        assert!(result.is_ok(), "Port 443 should be allowed");
+    fn test_allow_privileged_ports() {
+        // Standard ports (TFTP 69, DHCP 67, HTTP 80) are valid; whether the
+        // process may bind them is decided when binding
+        for port in [67, 69, 80, 443] {
+            assert!(validate_ip_port("127.0.0.1", port).is_ok(), "Port {} should be allowed", port);
+        }
     }
 
     #[test]

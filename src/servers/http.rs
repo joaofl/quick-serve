@@ -1,178 +1,743 @@
-use log::{debug, info, error};
+use log::{debug, info, warn, error};
 
 use bytes::Bytes;
 use crate::servers::Protocol;
+use crate::servers::stats::{self, ServerStats};
 use crate::utils::validation;
-use http_body_util::Full;
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
 
 use hyper_util::rt::TokioIo;
-use hyper::{Request, Response, StatusCode};
+use hyper::body::{Body, Frame, SizeHint};
+use hyper::header::{self, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
-use std::str::FromStr;
+use std::io::SeekFrom;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use super::Server;
+use super::server::{bind_error, ServeConfig, Shutdown};
+use crate::QuickServeResult;
+use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
+type HttpBody = BoxBody<Bytes, std::io::Error>;
 
-async fn receive_request(req: Request<hyper::body::Incoming>, base_path: Arc<PathBuf>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+/// Size of each chunk streamed to the client
+const CHUNK_SIZE: usize = 64 * 1024;
 
-    // Remove the trailing slash from the path to avoid 
-    // Path treating it as absolute path and ignoring the base path
-    let req_path = req.uri().path().strip_prefix('/').unwrap_or(req.uri().path());
+////////////////////////////////////////////////////////////////////////
+// Request handling
+////////////////////////////////////////////////////////////////////////
 
-    // Use the new validation function for security checks
-    let file_path = match crate::utils::validation::validate_file_path(&base_path, req_path) {
-        Ok(path) => path,
+/// What every request needs to know about the server
+struct Site {
+    root: PathBuf,
+    allow_upload: bool,
+}
+
+impl Site {
+    fn allowed_methods(&self) -> &'static str {
+        if self.allow_upload { "GET, HEAD, PUT" } else { "GET, HEAD" }
+    }
+}
+
+fn content_length(headers: &hyper::HeaderMap) -> u64 {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+async fn receive_request(
+    req: Request<hyper::body::Incoming>,
+    site: Arc<Site>,
+    client: SocketAddr,
+) -> Result<Response<HttpBody>, hyper::Error> {
+    let stats = stats::stats(&Protocol::Http);
+    stats.add_request();
+
+    let method = req.method().clone();
+    let uri_path = req.uri().path().to_string();
+    let request_size = content_length(req.headers());
+
+    let response = if method == Method::PUT {
+        upload(req, &site, client).await
+    } else {
+        handle(&req, &site, client).await
+    };
+
+    // The size logged is the one of the payload: sent, or uploaded
+    let size = if method == Method::PUT { request_size } else { content_length(response.headers()) };
+    let status = response.status();
+    let line = format!("{} \"{} {}\" {} {}", client.ip(), method, uri_path, status.as_u16(), stats::human_bytes(size));
+    if status.is_success() || status.is_redirection() {
+        info!("{}", line);
+    } else {
+        warn!("{}", line);
+    }
+
+    Ok(response)
+}
+
+/// Maps a URL path to a path in the served folder: returns the decoded URL
+/// path and the file path, or the error response to send
+fn resolve(uri_path: &str, root: &Path, client: SocketAddr) -> Result<(String, PathBuf), Response<HttpBody>> {
+    let decoded = percent_decode(uri_path)
+        .ok_or_else(|| text_response(StatusCode::BAD_REQUEST, "Invalid URL encoding"))?;
+
+    // Remove the leading slash so the path is not treated as absolute
+    let rel_path = decoded.trim_start_matches('/');
+
+    match validation::validate_file_path(&root.to_path_buf(), rel_path) {
+        Ok(path) => Ok((decoded, path)),
         Err(e) => {
-            error!("Path validation failed for '{}': {}", req_path, e);
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from("Invalid path")))
-                .unwrap());
+            warn!("Rejected path '{}' from {}: {}", decoded, client.ip(), e);
+            Err(text_response(StatusCode::BAD_REQUEST, "Invalid path"))
+        }
+    }
+}
+
+async fn handle(req: &Request<hyper::body::Incoming>, site: &Site, client: SocketAddr) -> Response<HttpBody> {
+    let head_only = match *req.method() {
+        Method::GET => false,
+        Method::HEAD => true,
+        _ => {
+            let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+            r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(site.allowed_methods()));
+            return r;
         }
     };
 
-    info!("Request path: {}", file_path.display());
+    let uri_path = req.uri().path();
+    let (decoded, file_path) = match resolve(uri_path, &site.root, client) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
 
-    if !file_path.exists() {
-        info!("File does not exist: {}", file_path.display());
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::from("File not found")))
-            .unwrap());
-    }
+    let metadata = match tokio::fs::metadata(&file_path).await {
+        Ok(m) => m,
+        Err(_) => return text_response(StatusCode::NOT_FOUND, "File not found"),
+    };
 
-    if !file_path.is_file() {
-        info!("Path is not a file: {}", file_path.display());
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(Full::new(Bytes::from("Path is not a file")))
-            .unwrap());
-    }
-
-    match tokio::fs::read(&file_path).await {
-        Ok(file_content) => {
-            info!("Successfully served file: {} ({} bytes)", file_path.display(), file_content.len());
-            Ok(Response::new(Full::new(Bytes::from(file_content))))
+    if metadata.is_dir() {
+        // Directories are always addressed with a trailing slash, so that
+        // relative links in the listing resolve correctly
+        if !uri_path.ends_with('/') {
+            let mut r = text_response(StatusCode::MOVED_PERMANENTLY, "Moved");
+            if let Ok(v) = HeaderValue::from_str(&format!("{}/", uri_path)) {
+                r.headers_mut().insert(header::LOCATION, v);
+            }
+            return r;
         }
+
+        let index = file_path.join("index.html");
+        if let Ok(m) = tokio::fs::metadata(&index).await {
+            if m.is_file() {
+                return serve_file(req, &index, &m, head_only).await;
+            }
+        }
+
+        return match directory_listing(&file_path, &decoded, site.allow_upload).await {
+            Ok(html) => {
+                let mut r = full_response(StatusCode::OK, html, head_only);
+                r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+                r
+            }
+            Err(e) => {
+                error!("Failed to list directory {}: {}", file_path.display(), e);
+                text_response(StatusCode::INTERNAL_SERVER_ERROR, "Cannot list directory")
+            }
+        };
+    }
+
+    serve_file(req, &file_path, &metadata, head_only).await
+}
+
+/// Stores the body of a PUT request as a file. The file is written under a
+/// temporary name and renamed when complete, so an interrupted upload never
+/// leaves a truncated file behind.
+async fn upload(req: Request<hyper::body::Incoming>, site: &Site, client: SocketAddr) -> Response<HttpBody> {
+    if !site.allow_upload {
+        let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "Uploads are not allowed (start quick-serve with --upload)");
+        r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(site.allowed_methods()));
+        return r;
+    }
+
+    let (decoded, path) = match resolve(req.uri().path(), &site.root, client) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
+    let name = match path.file_name() {
+        Some(name) if !decoded.ends_with('/') => name.to_string_lossy().to_string(),
+        _ => return text_response(StatusCode::BAD_REQUEST, "PUT needs a file name, e.g. /folder/file.bin"),
+    };
+    let parent = path.parent().unwrap_or(&site.root);
+    if !parent.is_dir() {
+        return text_response(StatusCode::CONFLICT, "The folder does not exist");
+    }
+    if path.is_dir() {
+        return text_response(StatusCode::CONFLICT, "A folder has that name");
+    }
+    let existed = path.exists();
+
+    let partial = parent.join(format!(".{}.part", name));
+    let mut file = match tokio::fs::File::create(&partial).await {
+        Ok(f) => f,
         Err(e) => {
-            error!("Failed to read file {}: {}", file_path.display(), e);
-            Ok(Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Full::new(Bytes::from("Internal server error")))
-                .unwrap())
+            error!("Cannot create {}: {}", partial.display(), e);
+            return text_response(StatusCode::FORBIDDEN, "Cannot write the file");
+        }
+    };
+
+    let stats = stats::stats(&Protocol::Http);
+    let mut received: u64 = 0;
+    let mut body = req.into_body();
+    while let Some(frame) = body.frame().await {
+        let data = match frame {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) => data,
+                Err(_) => continue, // trailers
+            },
+            Err(e) => {
+                warn!("Upload of {} from {} interrupted after {}: {}", decoded, client.ip(), stats::human_bytes(received), e);
+                drop(file);
+                let _ = tokio::fs::remove_file(&partial).await;
+                return text_response(StatusCode::BAD_REQUEST, "Upload interrupted");
+            }
+        };
+        if let Err(e) = file.write_all(&data).await {
+            error!("Cannot write {}: {}", partial.display(), e);
+            drop(file);
+            let _ = tokio::fs::remove_file(&partial).await;
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Cannot write the file");
+        }
+        received += data.len() as u64;
+        stats.add_bytes_received(data.len() as u64);
+    }
+
+    let finished = async {
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&partial, &path).await
+    };
+    if let Err(e) = finished.await {
+        error!("Cannot save {}: {}", path.display(), e);
+        let _ = tokio::fs::remove_file(&partial).await;
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Cannot write the file");
+    }
+
+    info!("{} uploaded {} ({})", client.ip(), decoded, stats::human_bytes(received));
+    if existed {
+        text_response(StatusCode::OK, "Replaced")
+    } else {
+        text_response(StatusCode::CREATED, "Created")
+    }
+}
+
+async fn serve_file(
+    req: &Request<hyper::body::Incoming>,
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    head_only: bool,
+) -> Response<HttpBody> {
+    let file_len = metadata.len();
+
+    let range = match req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        None => None,
+        Some(header) => match parse_range(header, file_len) {
+            RangeResult::Satisfiable(start, end) => Some((start, end)),
+            RangeResult::Ignore => None,
+            RangeResult::Unsatisfiable => {
+                let mut r = text_response(StatusCode::RANGE_NOT_SATISFIABLE, "Range not satisfiable");
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{}", file_len)) {
+                    r.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return r;
+            }
+        },
+    };
+
+    let (start, len, status) = match range {
+        Some((start, end)) => (start, end - start + 1, StatusCode::PARTIAL_CONTENT),
+        None => (0, file_len, StatusCode::OK),
+    };
+
+    let body: HttpBody = if head_only || len == 0 {
+        empty_body()
+    } else {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(e) => {
+                error!("Failed to open {}: {}", path.display(), e);
+                return text_response(StatusCode::FORBIDDEN, "Cannot read file");
+            }
+        };
+        if start > 0 {
+            if let Err(e) = file.seek(SeekFrom::Start(start)).await {
+                error!("Failed to seek {}: {}", path.display(), e);
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+            }
+        }
+        FileBody::new(file, len, path.display().to_string()).boxed()
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::CONTENT_TYPE, content_type(path))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::SERVER, concat!("quick-serve/", env!("CARGO_PKG_VERSION")));
+
+    if let Some((start, end)) = range {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, file_len));
+    }
+    if let Ok(modified) = metadata.modified() {
+        builder = builder.header(header::LAST_MODIFIED, http_date(modified));
+    }
+
+    builder.body(body).unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"))
+}
+
+////////////////////////////////////////////////////////////////////////
+// Bodies
+////////////////////////////////////////////////////////////////////////
+
+fn empty_body() -> HttpBody {
+    Full::new(Bytes::new()).map_err(|never| match never {}).boxed()
+}
+
+fn full_response(status: StatusCode, content: String, head_only: bool) -> Response<HttpBody> {
+    let len = content.len();
+    let body = if head_only { empty_body() } else {
+        Full::new(Bytes::from(content)).map_err(|never| match never {}).boxed()
+    };
+    let mut r = Response::new(body);
+    *r.status_mut() = status;
+    r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    r
+}
+
+fn text_response(status: StatusCode, msg: &str) -> Response<HttpBody> {
+    let mut r = full_response(status, format!("{}\n", msg), false);
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    r
+}
+
+/// Streams `remaining` bytes of a file to the client, recording progress in
+/// the HTTP statistics.
+struct FileBody {
+    file: tokio::fs::File,
+    remaining: u64,
+    sent: u64,
+    buf: Vec<u8>,
+    name: String,
+    stats: &'static ServerStats,
+}
+
+impl FileBody {
+    fn new(file: tokio::fs::File, len: u64, name: String) -> Self {
+        FileBody {
+            file,
+            remaining: len,
+            sent: 0,
+            buf: vec![0u8; CHUNK_SIZE],
+            name,
+            stats: stats::stats(&Protocol::Http),
         }
     }
 }
 
+impl Body for FileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
 
-pub trait HTTPRunner {
-    fn new(path: PathBuf, bind_ip: String, port: u16) -> Result<Self, crate::QuickServeError> where Self: Sized;
-    fn runner(&self);
-}
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return Poll::Ready(None);
+        }
 
-impl HTTPRunner for Server {
-    fn new(path: PathBuf, bind_ip: String, port: u16) -> Result<Self, crate::QuickServeError> {
-        let mut s = Server::default();
-
-        // Validate inputs with proper error handling
-        validation::validate_path(&path)?;
-        validation::validate_ip_port(&bind_ip, port)?;
-
-        s.path = Arc::new(path.clone()); // Make a clone of the path and store it in the Server struct
-        s.bind_address = IpAddr::from_str(&bind_ip)
-            .map_err(|e| crate::QuickServeError::validation(format!("Invalid IP address '{}': {}", bind_ip, e)))?;
-        s.port = port;
-
-        s.protocol = Protocol::Http;
-        HTTPRunner::runner(&s);
-        Ok(s)
+        let to_read = (this.remaining as usize).min(CHUNK_SIZE);
+        let mut read_buf = ReadBuf::new(&mut this.buf[..to_read]);
+        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    return Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "file shrank while being served",
+                    ))));
+                }
+                let chunk = Bytes::copy_from_slice(read_buf.filled());
+                this.remaining -= n as u64;
+                this.sent += n as u64;
+                this.stats.add_bytes_sent(n as u64);
+                if this.remaining == 0 {
+                    this.stats.add_transfer();
+                    debug!("Finished sending {} ({})", this.name, stats::human_bytes(this.sent));
+                }
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+        }
     }
 
-    fn runner(&self) {
-        let mut receiver = self.sender.subscribe();
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
 
-        let bind_address = self.bind_address;
-        let port = self.port;
-        let path = self.path.clone();
-        
-        tokio::spawn(async move {
-            loop {
-                debug!("HTTP runner started. Waiting command to connect...");
-                
-                let m = match receiver.recv().await {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        error!("Failed to receive message in HTTP runner: {}", e);
-                        break;
-                    }
-                };
-                debug!("Message received");
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
 
-                if m.connect {
-                    info!("Starting HTTP server on {}:{}", bind_address, port);
-                    
-                    let tsk = tokio::spawn(async move {
-                        let socket_addr = SocketAddr::new(bind_address, port);
-                        
-                        let listener = match TcpListener::bind(socket_addr).await {
-                            Ok(listener) => {
-                                info!("HTTP server listening on {}", socket_addr);
-                                listener
-                            }
-                            Err(e) => {
-                                error!("Failed to bind HTTP server to {}: {}", socket_addr, e);
-                                return;
-                            }
-                        };
+impl Drop for FileBody {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            warn!("Transfer of {} interrupted after {}", self.name, stats::human_bytes(self.sent));
+        }
+    }
+}
 
-                        loop {
-                            match listener.accept().await {
-                                Ok((stream, addr)) => {
-                                    debug!("New HTTP connection from {}", addr);
-                                    let io = TokioIo::new(stream);
-                                    let path_clone = path.clone();
+////////////////////////////////////////////////////////////////////////
+// Helpers
+////////////////////////////////////////////////////////////////////////
 
-                                    tokio::spawn(async move {
-                                        if let Err(err) = http1::Builder::new()
-                                            .serve_connection(io, service_fn(move |req| receive_request(req, path_clone.clone())))
-                                            .await
-                                        {
-                                            error!("Error serving HTTP connection from {}: {:?}", addr, err);
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    error!("Failed to accept HTTP connection: {}", e);
-                                    // Continue accepting other connections
-                                }
-                            }
+#[derive(Debug, PartialEq)]
+enum RangeResult {
+    /// Inclusive byte range
+    Satisfiable(u64, u64),
+    /// Malformed or multi-range header: serve the whole file
+    Ignore,
+    Unsatisfiable,
+}
+
+/// Parses a single-range `Range` header (`bytes=0-99`, `bytes=100-`, `bytes=-100`)
+fn parse_range(header: &str, len: u64) -> RangeResult {
+    let spec = match header.trim().strip_prefix("bytes=") {
+        Some(s) if !s.contains(',') => s.trim(),
+        _ => return RangeResult::Ignore,
+    };
+    let (start, end) = match spec.split_once('-') {
+        Some(p) => p,
+        None => return RangeResult::Ignore,
+    };
+
+    let (start, end) = match (start.trim(), end.trim()) {
+        ("", "") => return RangeResult::Ignore,
+        ("", suffix) => match suffix.parse::<u64>() {
+            Ok(0) => return RangeResult::Unsatisfiable,
+            Ok(n) => (len.saturating_sub(n), len.saturating_sub(1)),
+            Err(_) => return RangeResult::Ignore,
+        },
+        (start, "") => match start.parse::<u64>() {
+            Ok(s) => (s, len.saturating_sub(1)),
+            Err(_) => return RangeResult::Ignore,
+        },
+        (start, end) => match (start.parse::<u64>(), end.parse::<u64>()) {
+            (Ok(s), Ok(e)) if s <= e => (s, e.min(len.saturating_sub(1))),
+            (Ok(_), Ok(_)) => return RangeResult::Ignore,
+            _ => return RangeResult::Ignore,
+        },
+    };
+
+    if len == 0 || start >= len {
+        return RangeResult::Unsatisfiable;
+    }
+    RangeResult::Satisfiable(start, end)
+}
+
+/// Decodes `%XX` sequences of a URL path. Returns `None` if the result is not
+/// valid UTF-8 or an escape is malformed.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Encodes a path segment for use in a URL
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn http_date(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t)
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+/// Guesses the content type from the file extension
+fn content_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "txt" | "log" | "md" | "csv" | "sh" | "py" | "rs" | "c" | "h" | "cpp" | "hpp"
+        | "yaml" | "yml" | "toml" | "ini" | "conf" | "cfg" | "dts" | "dtsi" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "xz" => "application/x-xz",
+        "bz2" => "application/x-bzip2",
+        "zst" => "application/zstd",
+        "tar" => "application/x-tar",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Upload button for directory listings: each file is sent with a PUT
+const UPLOAD_HTML: &str = r#"<div class="upload">
+  <label>Upload files<input id="upload" type="file" multiple hidden></label>
+  <span id="status">or drop files on this page</span>
+</div>
+<script>
+const statusLine = document.getElementById('status');
+async function send(files) {
+  files = [...files];
+  for (const [i, f] of files.entries()) {
+    statusLine.textContent = `Uploading ${f.name} (${i + 1}/${files.length})…`;
+    const r = await fetch(encodeURIComponent(f.name), { method: 'PUT', body: f });
+    if (!r.ok) { statusLine.textContent = `${f.name}: ${r.status} ${await r.text()}`; return; }
+  }
+  location.reload();
+}
+document.getElementById('upload').addEventListener('change', e => send(e.target.files));
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
+addEventListener('dragleave', () => document.body.classList.remove('drag'));
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); send(e.dataTransfer.files); });
+</script>
+"#;
+
+/// Renders an HTML index of a directory
+async fn directory_listing(dir: &Path, url_path: &str, allow_upload: bool) -> std::io::Result<String> {
+    let mut entries = Vec::new();
+    let mut rd = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = rd.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = entry.metadata().await.ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.and_then(|m| m.modified().ok());
+        entries.push((is_dir, name, size, modified));
+    }
+    // Directories first, then case-insensitive by name
+    // Hide uploads in progress
+    entries.retain(|(_, name, _, _)| !(name.starts_with('.') && name.ends_with(".part")));
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+
+    let title = html_escape(url_path);
+    let mut rows = String::new();
+    if url_path != "/" {
+        rows.push_str("<tr><td><a href=\"../\">../</a></td><td></td><td></td></tr>\n");
+    }
+    for (is_dir, name, size, modified) in &entries {
+        let href = percent_encode(name) + if *is_dir { "/" } else { "" };
+        let label = html_escape(name) + if *is_dir { "/" } else { "" };
+        let size = if *is_dir { "—".to_string() } else { stats::human_bytes(*size) };
+        let modified = modified
+            .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default();
+        let class = if *is_dir { "dir" } else { "file" };
+        rows.push_str(&format!(
+            "<tr class=\"{class}\"><td><a href=\"{href}\">{label}</a></td><td class=\"num\">{size}</td><td>{modified}</td></tr>\n"
+        ));
+    }
+
+    Ok(format!(r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Index of {title}</title>
+<style>
+  :root {{ color-scheme: light dark; --fg:#1f2328; --muted:#656d76; --bg:#fff; --row:#f6f8fa; --link:#0969da; }}
+  @media (prefers-color-scheme: dark) {{ :root {{ --fg:#e6edf3; --muted:#8d96a0; --bg:#0d1117; --row:#161b22; --link:#4493f8; }} }}
+  body {{ font: 14px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: var(--fg); background: var(--bg); }}
+  h1 {{ font-size: 1.25rem; font-weight: 600; word-break: break-all; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  th {{ text-align: left; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--row); padding: .4rem .6rem; }}
+  td {{ padding: .35rem .6rem; font-family: ui-monospace, monospace; }}
+  tr:nth-child(even) td {{ background: var(--row); }}
+  td.num {{ text-align: right; white-space: nowrap; }}
+  a {{ color: var(--link); text-decoration: none; }}
+  a:hover {{ text-decoration: underline; }}
+  tr.dir a {{ font-weight: 600; }}
+  footer {{ margin-top: 1.5rem; color: var(--muted); font-size: 12px; }}
+  .upload {{ margin-top: 1.25rem; display: flex; gap: .75rem; align-items: center; color: var(--muted); }}
+  .upload label {{ padding: .4rem .9rem; border-radius: 6px; background: var(--link); color: #fff; cursor: pointer; }}
+  body.drag {{ outline: 3px dashed var(--link); outline-offset: -10px; }}
+</style>
+</head>
+<body>
+<h1>Index of {title}</h1>
+<table>
+<thead><tr><th>Name</th><th style="text-align:right">Size</th><th>Modified</th></tr></thead>
+<tbody>
+{rows}</tbody>
+</table>
+{upload}<footer>{count} entries · served by quick-serve {version}</footer>
+</body>
+</html>
+"#, count = entries.len(), version = env!("CARGO_PKG_VERSION"), upload = if allow_upload { UPLOAD_HTML } else { "" }))
+}
+
+////////////////////////////////////////////////////////////////////////
+// Server
+////////////////////////////////////////////////////////////////////////
+
+/// Serves `config.path` over HTTP until `shutdown` resolves
+pub async fn serve(config: ServeConfig, mut shutdown: Shutdown) -> QuickServeResult<()> {
+    let addr = SocketAddr::new(config.bind_ip, config.port);
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| bind_error(&Protocol::Http, addr, config.port, e))?;
+    info!("HTTP server listening on {}", addr);
+    stats::stats(&Protocol::Http).mark_running();
+
+    let site = Arc::new(Site { root: config.path, allow_upload: config.allow_upload });
+    let mut connections = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, client)) => {
+                    debug!("New HTTP connection from {}", client);
+                    let site = site.clone();
+                    connections.spawn(async move {
+                        let service = service_fn(move |req| receive_request(req, site.clone(), client));
+                        if let Err(err) = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await {
+                            debug!("HTTP connection from {} ended with error: {}", client, err);
                         }
                     });
-
-                    // Wait for stop command
-                    match receiver.recv().await {
-                        Ok(_) => {
-                            info!("Stop command received, shutting down HTTP server");
-                            tsk.abort();
-                            debug!("HTTP server stopped");
-                            break;
-                        }
-                        Err(e) => {
-                            error!("Failed to receive stop command: {}", e);
-                            tsk.abort();
-                            break;
-                        }
-                    }
                 }
-            }
-        });
+                Err(e) => warn!("Failed to accept HTTP connection: {}", e),
+            },
+        }
+        // Forget the connections that are done
+        while connections.try_join_next().is_some() {}
     }
+
+    // Close the connections still open
+    connections.abort_all();
+    Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn test_parse_range() {
+        assert_eq!(parse_range("bytes=0-99", 1000), RangeResult::Satisfiable(0, 99));
+        assert_eq!(parse_range("bytes=100-", 1000), RangeResult::Satisfiable(100, 999));
+        assert_eq!(parse_range("bytes=-100", 1000), RangeResult::Satisfiable(900, 999));
+        assert_eq!(parse_range("bytes=-5000", 1000), RangeResult::Satisfiable(0, 999));
+        assert_eq!(parse_range("bytes=900-5000", 1000), RangeResult::Satisfiable(900, 999));
+        assert_eq!(parse_range("bytes=1000-", 1000), RangeResult::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-1", 0), RangeResult::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), RangeResult::Ignore);
+        assert_eq!(parse_range("items=0-1", 1000), RangeResult::Ignore);
+        assert_eq!(parse_range("bytes=abc", 1000), RangeResult::Ignore);
+        assert_eq!(parse_range("bytes=9-1", 1000), RangeResult::Ignore);
+    }
+
+    #[test]
+    fn test_percent_decode() {
+        assert_eq!(percent_decode("/a%20b.txt").as_deref(), Some("/a b.txt"));
+        assert_eq!(percent_decode("/caf%C3%A9").as_deref(), Some("/café"));
+        assert_eq!(percent_decode("/plain").as_deref(), Some("/plain"));
+        assert_eq!(percent_decode("/bad%2"), None);
+        assert_eq!(percent_decode("/bad%zz"), None);
+        assert_eq!(percent_decode("/%FF"), None);
+    }
+
+    #[test]
+    fn test_percent_encode_roundtrip() {
+        for name in ["a b.txt", "café", "100%.bin", "x#y?z"] {
+            assert_eq!(percent_decode(&percent_encode(name)).as_deref(), Some(name));
+        }
+        assert_eq!(percent_encode("image-1.2_final~.bin"), "image-1.2_final~.bin");
+    }
+
+    #[test]
+    fn test_html_escape() {
+        assert_eq!(html_escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+    }
+
+    #[test]
+    fn test_content_type() {
+        assert_eq!(content_type(Path::new("index.HTML")), "text/html; charset=utf-8");
+        assert_eq!(content_type(Path::new("rootfs.tar")), "application/x-tar");
+        assert_eq!(content_type(Path::new("zImage")), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn test_directory_listing_escapes_and_sorts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b<script>.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("A file.bin"), b"xy").unwrap();
+        std::fs::create_dir(dir.path().join("zdir")).unwrap();
+
+        let html = directory_listing(dir.path(), "/sub/", false).await.unwrap();
+        assert!(html.contains("b&lt;script&gt;.txt"));
+        assert!(!html.contains("b<script>"));
+        assert!(html.contains("href=\"A%20file.bin\""));
+        assert!(html.contains("href=\"../\""));
+        // Directories are listed before files
+        assert!(html.find("zdir/").unwrap() < html.find("A file.bin").unwrap());
+    }
+}

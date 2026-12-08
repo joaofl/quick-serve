@@ -1,107 +1,184 @@
-use log::{info, debug, error};
+use log::{info, warn};
 
-use super::{Protocol, Server};
+use super::server::{Protocol, ServeConfig, Shutdown};
+use crate::{QuickServeError, QuickServeResult};
+use crate::servers::stats::{self, ServerStats};
 
 // Create the TFTP server.
-use async_tftp::server::TftpServerBuilder;
-use std::{net::IpAddr, ops::Deref, path::PathBuf, str::FromStr};
-use crate::utils::validation;
-use std::sync::Arc;
+use async_tftp::packet;
+use async_tftp::server::handlers::{DirHandler, DirHandlerMode};
+use async_tftp::server::{Handler, TftpServerBuilder};
+use futures_lite::{AsyncRead, AsyncWrite};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::net::IpAddr;
 
 
-pub trait TFTPRunner {
-    fn new(path: PathBuf, bind_ip: String, port: u16) -> Result<Self, crate::QuickServeError> where Self: Sized;
-    fn runner(&self);
+/// Directory handler that logs requests and records statistics
+struct StatsHandler {
+    inner: DirHandler,
+    allow_upload: bool,
 }
 
-impl TFTPRunner for Server {
-    fn new(path: PathBuf, bind_ip: String, port: u16) -> Result<Self, crate::QuickServeError> {
-        let mut s = Server::default();
-        
-        // Validate inputs with proper error handling
-        validation::validate_path(&path)?;
-        validation::validate_ip_port(&bind_ip, port)?;
-        
-        let path = validation::ensure_trailing_slash(&path);
-        s.path = Arc::new(path);
-        s.bind_address = IpAddr::from_str(&bind_ip)
-            .map_err(|e| crate::QuickServeError::validation(format!("Invalid IP address '{}': {}", bind_ip, e)))?;
-        s.port = port;
+impl Handler for StatsHandler {
+    type Reader = CountingReader<<DirHandler as Handler>::Reader>;
+    type Writer = CountingWriter<<DirHandler as Handler>::Writer>;
 
-        s.protocol = Protocol::Tftp;
-        TFTPRunner::runner(&s);
-        Ok(s)
-    }
-    fn runner(&self) {
-        let mut receiver = self.sender.subscribe();
-        
-        let bind_address = self.bind_address.clone();
-        let port = self.port;
-        let path = self.path.clone();
+    async fn read_req_open(
+        &mut self,
+        client: &SocketAddr,
+        path: &Path,
+    ) -> Result<(Self::Reader, Option<u64>), packet::Error> {
+        let stats = stats::stats(&Protocol::Tftp);
+        stats.add_request();
 
-        tokio::spawn(async move {
-            loop {
-                // Get notified about the server's spawned task
-                let m = match receiver.recv().await {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        error!("Failed to receive message in TFTP runner: {}", e);
-                        break;
-                    }
-                };
-
-                if m.connect {
-                    info!("Starting TFTP server on {}:{}", bind_address, port);
-                    let tsk = tokio::spawn(async move {
-                        let addr = format!("{}:{}", bind_address, port);
-                        
-                        // Build TFTP server with proper error handling
-                        let tftpd_result = TftpServerBuilder::with_dir_ro(path.deref())
-                            .map_err(|e| format!("Failed to create TFTP server: {}", e))
-                            .and_then(|builder| {
-                                addr.parse()
-                                    .map_err(|e| format!("Invalid address '{}': {}", addr, e))
-                                    .map(|parsed_addr| builder.bind(parsed_addr))
-                            });
-
-                        match tftpd_result {
-                            Ok(builder) => {
-                                match builder.build().await {
-                                    Ok(tftpd) => {
-                                        info!("TFTP server listening on {}", addr);
-                                        if let Err(e) = tftpd.serve().await {
-                                            error!("TFTP server error: {}", e);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to build TFTP server: {}", e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to create TFTP server: {}", e);
-                            }
-                        }
-                    });
-
-                    // Wait for stop command
-                    match receiver.recv().await {
-                        Ok(_) => {
-                            info!("Stop command received, shutting down TFTP server");
-                            tsk.abort();
-                            debug!("TFTP server stopped");
-                            break;
-                        }
-                        Err(e) => {
-                            error!("Failed to receive stop command: {}", e);
-                            tsk.abort();
-                            break;
-                        }
-                    }
-                }
+        match self.inner.read_req_open(client, path).await {
+            Ok((reader, size)) => {
+                info!("{} RRQ {} ({})", client.ip(), path.display(),
+                    size.map(stats::human_bytes).unwrap_or_else(|| "unknown size".into()));
+                Ok((CountingReader::new(reader, client.ip(), path.display().to_string()), size))
             }
-        });
+            Err(e) => {
+                warn!("{} RRQ {} failed: {:?}", client.ip(), path.display(), e);
+                Err(e)
+            }
+        }
+    }
+
+    async fn write_req_open(
+        &mut self,
+        client: &SocketAddr,
+        path: &Path,
+        size: Option<u64>,
+    ) -> Result<Self::Writer, packet::Error> {
+        if !self.allow_upload {
+            warn!("{} WRQ {} refused: uploads are not allowed", client.ip(), path.display());
+            return Err(packet::Error::IllegalOperation);
+        }
+        stats::stats(&Protocol::Tftp).add_request();
+        match self.inner.write_req_open(client, path, size).await {
+            Ok(writer) => {
+                info!("{} WRQ {}", client.ip(), path.display());
+                Ok(CountingWriter::new(writer, client.ip(), path.display().to_string()))
+            }
+            Err(e) => {
+                warn!("{} WRQ {} failed: {:?}", client.ip(), path.display(), e);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Counts the bytes read from a file, and records a transfer when it is read
+/// to the end
+struct CountingReader<R> {
+    inner: R,
+    sent: u64,
+    done: bool,
+    client: IpAddr,
+    name: String,
+    stats: &'static ServerStats,
+}
+
+impl<R> CountingReader<R> {
+    fn new(inner: R, client: IpAddr, name: String) -> Self {
+        CountingReader { inner, sent: 0, done: false, client, name, stats: stats::stats(&Protocol::Tftp) }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(n)) = res {
+            if n == 0 {
+                if !self.done {
+                    self.done = true;
+                    self.stats.add_transfer();
+                    info!("{} finished {} ({})", self.client, self.name, stats::human_bytes(self.sent));
+                }
+            } else {
+                self.sent += n as u64;
+                self.stats.add_bytes_sent(n as u64);
+            }
+        }
+        res
+    }
+}
+
+impl<R> Drop for CountingReader<R> {
+    fn drop(&mut self) {
+        if !self.done {
+            warn!("{} transfer of {} interrupted after {}", self.client, self.name, stats::human_bytes(self.sent));
+        }
     }
 }
 
 
+/// Counts the bytes written to an uploaded file, and logs the upload when the
+/// file is closed
+struct CountingWriter<W> {
+    inner: W,
+    received: u64,
+    closed: bool,
+    client: IpAddr,
+    name: String,
+    stats: &'static ServerStats,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W, client: IpAddr, name: String) -> Self {
+        CountingWriter { inner, received: 0, closed: false, client, name, stats: stats::stats(&Protocol::Tftp) }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res {
+            self.received += n as u64;
+            self.stats.add_bytes_received(n as u64);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_close(cx);
+        if let Poll::Ready(Ok(())) = res {
+            if !self.closed {
+                self.closed = true;
+                info!("{} uploaded {} ({})", self.client, self.name, stats::human_bytes(self.received));
+            }
+        }
+        res
+    }
+}
+
+/// Serves `config.path` over TFTP until `shutdown` resolves. Clients can only
+/// write if `config.allow_upload` is set.
+pub async fn serve(config: ServeConfig, shutdown: Shutdown) -> QuickServeResult<()> {
+    let addr = SocketAddr::new(config.bind_ip, config.port);
+
+    let mode = if config.allow_upload { DirHandlerMode::ReadWrite } else { DirHandlerMode::ReadOnly };
+    let inner = DirHandler::new(&config.path, mode)
+        .map_err(|e| QuickServeError::validation(format!("TFTP cannot serve {}: {}", config.path.display(), e)))?;
+
+    let tftpd = TftpServerBuilder::with_handler(StatsHandler { inner, allow_upload: config.allow_upload })
+        .bind(addr)
+        .build()
+        .await
+        .map_err(|e| QuickServeError::Network(format!("TFTP cannot bind {}: {}", addr, e)))?;
+
+    info!("TFTP server listening on {}", addr);
+    stats::stats(&Protocol::Tftp).mark_running();
+
+    tokio::select! {
+        _ = shutdown => Ok(()),
+        res = tftpd.serve() => res.map_err(|e| QuickServeError::Network(format!("TFTP server error: {}", e))),
+    }
+}

@@ -1,107 +1,164 @@
-use std::net::IpAddr;
-use std::path::PathBuf;
-use std::str::FromStr;
-use log::{debug, info, error};
+use std::fmt::Debug;
+use std::net::SocketAddr;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use log::{debug, info, warn};
+use unftp_core::auth::DefaultUser;
+use unftp_core::storage::{Error as StorageError, ErrorKind, Fileinfo, Metadata, StorageBackend};
+use libunftp::notification::{DataEvent, DataListener, EventMeta};
 use unftp_sbe_fs::Filesystem;
 use std::time::Duration;
-use super::Server;
-use crate::servers::Protocol;
-use crate::utils::validation;
-use std::sync::Arc;
+use super::server::{bind_error, Protocol, ServeConfig, Shutdown};
+use crate::servers::stats;
+use crate::{QuickServeError, QuickServeResult};
+use tokio::net::TcpListener;
+
+/// Ports used for passive-mode data connections
+const PASSIVE_PORTS: RangeInclusive<u16> = 50000..=65535;
 
 
-pub trait FTPRunner {
-    fn new(path: PathBuf, bind_ip: String, port: u16) -> Result<Self, crate::QuickServeError> where Self: Sized;
-    fn runner(&self);
+/// The local filesystem, read-only unless uploads are allowed
+#[derive(Debug)]
+struct Storage {
+    fs: Filesystem,
+    writable: bool,
 }
 
-impl FTPRunner for Server {
-    fn new(path: PathBuf, bind_ip: String, port: u16) -> Result<Self, crate::QuickServeError> {
-        let mut s = Server::default();
+impl Storage {
+    fn check_writable(&self, what: &str, path: &Path) -> unftp_core::storage::Result<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            warn!("Refused to {} {}: uploads are not allowed", what, path.display());
+            Err(StorageError::from(ErrorKind::PermissionDenied))
+        }
+    }
+}
 
-        // Validate inputs with proper error handling
-        validation::validate_path(&path)?;
-        validation::validate_ip_port(&bind_ip, port)?;
+#[async_trait::async_trait]
+impl StorageBackend<DefaultUser> for Storage {
+    type Metadata = <Filesystem as StorageBackend<DefaultUser>>::Metadata;
 
-        let path = validation::ensure_trailing_slash(&path);
-        s.path = Arc::new(path);
-        s.bind_address = IpAddr::from_str(&bind_ip)
-            .map_err(|e| crate::QuickServeError::validation(format!("Invalid IP address '{}': {}", bind_ip, e)))?;
-        s.port = port;
-
-        s.protocol = Protocol::Ftp;
-        FTPRunner::runner(&s);
-        Ok(s)
+    fn supported_features(&self) -> u32 {
+        StorageBackend::<DefaultUser>::supported_features(&self.fs)
     }
 
-    fn runner(&self) {
-        let mut receiver = self.sender.subscribe();
+    async fn metadata<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<Self::Metadata> {
+        self.fs.metadata(user, path).await
+    }
 
-        let bind_address = self.bind_address;
-        let port = self.port;
-        let path = self.path.to_string_lossy().to_string();
+    async fn list<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<Vec<Fileinfo<PathBuf, Self::Metadata>>>
+    where
+        Self::Metadata: Metadata,
+    {
+        self.fs.list(user, path).await
+    }
 
-        tokio::spawn(async move {
-            loop {
-                debug!("FTP runner started... Waiting command to connect...");
-                
-                let m = match receiver.recv().await {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        error!("Failed to receive message in FTP runner: {}", e);
-                        break;
-                    }
-                };
-                debug!("Message received");
+    async fn get<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P, start_pos: u64)
+        -> unftp_core::storage::Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>
+    {
+        self.fs.get(user, path, start_pos).await
+    }
 
-                if m.connect {
-                    info!("Starting FTP server on {}:{}", bind_address, port);
-                    
-                    // Define new server with proper error handling
-                    let path_for_factory = path.clone();
-                    let server_result = libunftp::ServerBuilder::new(Box::new(move || {
-                        Filesystem::new(&path_for_factory).expect("Failed to create FTP filesystem backend")
-                    }))
-                        .passive_ports(50000..=65535)
-                        .metrics()
-                        .shutdown_indicator(async move {
-                            loop {
-                                info!("FTP server connected. Waiting command to disconnect...");
-                                match receiver.recv().await {
-                                    Ok(_) => break,
-                                    Err(e) => {
-                                        error!("Failed to receive stop command: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
-                            debug!("Gracefully terminating the FTP server");
-                            // Give a few seconds to potential ongoing connections to finish, 
-                            // otherwise finish immediately
-                            libunftp::options::Shutdown::new().grace_period(Duration::from_secs(5))
-                        })
-                        .build();
+    async fn put<P: AsRef<Path> + Send + Debug, R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static>(
+        &self,
+        user: &DefaultUser,
+        input: R,
+        path: P,
+        start_pos: u64,
+    ) -> unftp_core::storage::Result<u64> {
+        self.check_writable("store", path.as_ref())?;
+        self.fs.put(user, input, path, start_pos).await
+    }
 
-                    match server_result {
-                        Ok(server) => {
-                            let listen_addr = format!("{}:{}", bind_address, port);
-                            info!("FTP server listening on {}", listen_addr);
-                            
-                            if let Err(e) = server.listen(&listen_addr).await {
-                                error!("Error starting the FTP server on {}: {}", listen_addr, e);
-                            } else {
-                                info!("FTP server stopped gracefully");
-                            }
-                        }
-                        Err(e) => {
-                            error!("Failed to build FTP server: {}", e);
-                        }
-                    }
-                    break;
-                }
+    async fn del<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<()> {
+        self.check_writable("delete", path.as_ref())?;
+        self.fs.del(user, path).await
+    }
+
+    async fn mkd<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<()> {
+        self.check_writable("create", path.as_ref())?;
+        self.fs.mkd(user, path).await
+    }
+
+    async fn rename<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, from: P, to: P) -> unftp_core::storage::Result<()> {
+        self.check_writable("rename", from.as_ref())?;
+        self.fs.rename(user, from, to).await
+    }
+
+    async fn rmd<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<()> {
+        self.check_writable("remove", path.as_ref())?;
+        self.fs.rmd(user, path).await
+    }
+
+    async fn cwd<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<()> {
+        self.fs.cwd(user, path).await
+    }
+}
+
+
+/// Logs FTP file operations and records them in the statistics
+#[derive(Debug)]
+struct StatsListener;
+
+#[async_trait::async_trait]
+impl DataListener for StatsListener {
+    async fn receive_data_event(&self, e: DataEvent, m: EventMeta) {
+        let stats = stats::stats(&Protocol::Ftp);
+        match e {
+            DataEvent::Got { path, bytes } => {
+                stats.add_request();
+                stats.add_transfer();
+                stats.add_bytes_sent(bytes);
+                info!("{} downloaded {} ({})", m.username, path, stats::human_bytes(bytes));
             }
-        });
+            DataEvent::Put { path, bytes } => {
+                stats.add_request();
+                stats.add_bytes_received(bytes);
+                info!("{} uploaded {} ({})", m.username, path, stats::human_bytes(bytes));
+            }
+            DataEvent::Deleted { path } => info!("{} deleted {}", m.username, path),
+            DataEvent::MadeDir { path } => info!("{} created directory {}", m.username, path),
+            DataEvent::RemovedDir { path } => info!("{} removed directory {}", m.username, path),
+            DataEvent::Renamed { from, to } => info!("{} renamed {} to {}", m.username, from, to),
+        }
     }
 }
 
 
+/// Serves `config.path` over anonymous FTP until `shutdown` resolves. Clients
+/// can only write if `config.allow_upload` is set.
+pub async fn serve(config: ServeConfig, shutdown: Shutdown) -> QuickServeResult<()> {
+    let addr = SocketAddr::new(config.bind_ip, config.port);
+
+    // Bind first, so that a port already in use is reported as a failure
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| bind_error(&Protocol::Ftp, addr, config.port, e))?;
+
+    let root = config.path.clone();
+    let writable = config.allow_upload;
+    let server = libunftp::ServerBuilder::new(Box::new(move || Storage {
+        fs: Filesystem::new(&root).expect("Failed to create FTP filesystem backend"),
+        writable,
+    }))
+        .greeting("Welcome to quick-serve")
+        .passive_ports(PASSIVE_PORTS)
+        .notify_data(StatsListener)
+        .shutdown_indicator(async move {
+            shutdown.await;
+            debug!("Gracefully terminating the FTP server");
+            // Give ongoing transfers a moment to finish
+            libunftp::options::Shutdown::new().grace_period(Duration::from_secs(2))
+        })
+        .build()
+        .map_err(|e| QuickServeError::server_lifecycle(format!("Cannot create FTP server: {}", e)))?;
+
+    info!("FTP server listening on {}", addr);
+    stats::stats(&Protocol::Ftp).mark_running();
+
+    server
+        .listen_with_listener(listener)
+        .await
+        .map_err(|e| QuickServeError::Network(format!("FTP server error: {}", e)))
+}

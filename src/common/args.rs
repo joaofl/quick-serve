@@ -5,6 +5,9 @@ use clap::ArgAction;
 
 use crate::Protocol;
 
+pub const DEFAULT_BIND_IP: &str = "127.0.0.1";
+pub const DEFAULT_SERVE_DIR: &str = ".";
+
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Quick-Serve", long_about = "Instant file serving made easy")]
 pub struct Cli {
@@ -17,27 +20,54 @@ pub struct Cli {
         action = ArgAction::SetTrue,
     )] pub headless: bool,
 
+    // No `default_value` for these two: the GUI uses them only when given
     #[arg(
-        help = "Bind IP",
+        help = format!("Bind IP [default: {}]", DEFAULT_BIND_IP),
         short, long, required = false,
-        default_value = "127.0.0.1",
         value_name = "IP",
         require_equals = true,
-    )] pub bind_ip: String,
+    )] pub bind_ip: Option<String>,
 
     #[arg(
-        help = "Directory to serve",
+        help = format!("Directory to serve [default: {}]", DEFAULT_SERVE_DIR),
         short = 'd', long, required = false,
-        default_value = "/tmp/",
         value_name = "PATH",
         require_equals = true,
-    )] pub serve_dir: String,
+    )] pub serve_dir: Option<String>,
 
     #[arg(
-        help = "Verbose logging",
+        help = "Verbose logging (-vv to include libraries)",
         short, long, required = false,
         action = clap::ArgAction::Count,
     )] pub verbose: u8,
+
+    #[arg(
+        help = "Let clients upload files (HTTP PUT, FTP, TFTP)",
+        short, long, required = false,
+        action = ArgAction::SetTrue,
+    )] pub upload: bool,
+
+    #[arg(
+        help = "Addresses the DHCP server hands out, e.g. 100-150 or 10.0.0.100-10.0.0.150 [default: .100-.199 of the bind IP's /24]",
+        long, required = false,
+        value_name = "FIRST-LAST",
+        require_equals = true,
+    )] pub dhcp_range: Option<String>,
+
+    #[arg(
+        help = "Stop serving and exit after SECS seconds",
+        short, long, required = false,
+        value_name = "SECS",
+        require_equals = true,
+    )] pub timeout: Option<u64>,
+
+    #[arg(
+        help = "Stop serving and exit after N files were transferred",
+        short = 'n', long, required = false,
+        value_name = "N",
+        require_equals = true,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )] pub max_transfers: Option<u64>,
 
     #[arg(
         default_missing_value = Protocol::Http.get_default_port().to_string(),
@@ -76,4 +106,12 @@ pub struct Cli {
     )] pub dhcp: Option<u32>,
 }
 
+impl Cli {
+    pub fn bind_ip(&self) -> String {
+        self.bind_ip.clone().unwrap_or_else(|| DEFAULT_BIND_IP.to_string())
+    }
 
+    pub fn serve_dir(&self) -> String {
+        self.serve_dir.clone().unwrap_or_else(|| DEFAULT_SERVE_DIR.to_string())
+    }
+}
