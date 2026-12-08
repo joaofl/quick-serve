@@ -11,16 +11,15 @@
 /// ``` ignore
 /// toggle_ui(ui, &mut my_bool);
 /// ```
-
 #[allow(dead_code)]
-fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+fn toggle_ui(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     let desired_size = ui.spacing().interact_size.y * egui::vec2(2.0, 1.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, ""));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, label));
 
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool(response.id, *on);
@@ -43,8 +42,9 @@ fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 ///
 /// ## Example:
 /// ``` ignore
-/// ui.add(toggle(&mut my_bool));
+/// ui.add(toggle(&mut my_bool, "Accessible name"));
 /// ```
-pub fn toggle(on: &mut bool) -> impl egui::Widget + '_ {
-    move |ui: &mut egui::Ui| toggle_ui(ui, on)
+pub fn toggle(on: &mut bool, label: impl Into<String>) -> impl egui::Widget + '_ {
+    let label = label.into();
+    move |ui: &mut egui::Ui| toggle_ui(ui, on, &label)
 }

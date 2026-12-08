@@ -2,17 +2,37 @@
 [package]
 authors =  ["João Loureiro"]
 name = "quick-serve"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/joaofl/quick-serve"
-homepage = "https://github.com/joaofl/quick-serve"
 description = "Quick Serve: A zero-config, multi-platform, multi-protocol standalone server for prompt file serving, with or without GUI."
 categories = ["command-line-utilities", "development-tools"]
 
+# `cargo binstall quick-serve` downloads the binaries of the GitHub release
+# instead of building them (see .github/workflows/release.yml)
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [features]
-ui = ["dep:egui", "dep:eframe", "dep:rfd"]
+ui = ["dep:egui", "dep:eframe", "dep:rfd", "dep:serde"]
+# Lets tools (e.g. egui_mcp) see and drive the window: run with EGUI_INSPECTION=1.
+# Development only: it listens on a local port.
+inspection = ["ui", "eframe/inspection"]
+# An icon in the system tray: the window can be closed while serving.
+# Experimental: on Wayland a window cannot be hidden, so closing it quits.
+tray = ["ui", "dep:tray-icon", "dep:zbus"]
 default = ["ui"]
+
+[lib]
+name = "quick_serve"
+path = "src/lib.rs"
 
 [[bin]]
 name = "quick-serve-gui"
@@ -25,48 +45,62 @@ path = "src/main_cli.rs"
 
 [dependencies]
 # Tokio async runtime with only required features
-tokio = { version = "1.50.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "fs"]}
-async-trait = "0.1.89"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "fs"]}
+async-trait = "0.1.92"
+futures-lite = "2.7.0"
 
 # FTP server deps
-libunftp = "0.23.0"
-unftp-sbe-fs = "0.4.0"
+libunftp = "0.26.0"
+unftp-sbe-fs = "0.4.2"
+unftp-core = "0.1.1"
 
 # TFTP server
 async-tftp = "0.4.2"
 
 # HTTP server deps
-hyper = { version = "1.9.0", features = ["server", "http1"] }
-http-body-util = "0.1.3"
-hyper-util = { version = "0.1.20", features = ["tokio", "server", "server-auto"] }
-bytes = "1.11.1"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+http-body-util = "0.1.5"
+hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto"] }
+bytes = "1.12.2"
 
 # DHCP server deps
 dhcp4r = "0.2.3"
 
 # Log related
-log = "0.4.29"
+log = "0.4.35"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+
+# Network interface discovery (to show reachable URLs)
+if-addrs = "0.16.0"
 
 # For the headless version
-clap = { version = "4.6.0", features = ["derive", "string"] }
-ctrlc = "3.5.2"
-sha2 = "0.11.0"
+clap = { version = "4.6.10", features = ["derive", "string"] }
+ctrlc = "3.5.4"
 
 # For the gui version
-egui = {version = "0.34.1", optional = true}
-eframe = {version = "0.34.1", features = ["wayland"], optional = true}
-rfd = {version = "0.17.2", optional = true}
+egui = {version = "0.38.0", features = ["monochrome_emoji_fonts"], optional = true}
+eframe = {version = "0.38.0", features = ["wayland", "persistence"], optional = true}
+rfd = {version = "0.18.0", optional = true}
+serde = {version = "1.0.229", features = ["derive"], optional = true}
+zip = { version = "9.9.0", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false, optional = true }
+nfs3_server = "0.12"
+dav-server = { version = "0.12", default-features = false, features = ["localfs"] }
+base64 = "0.22"
+
+# The tray over D-Bus (StatusNotifierItem), without GTK
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"], optional = true }
+zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 [dev-dependencies]
-
-testcontainers = { version = "0.27.2" }
-testcontainers-modules = { version = "0.15.0", features = ["blocking"] }
-
-sha2 = "0.11.0"
+egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
+egui_inspection = "0.38.0"
 tempfile = "3.27.0"
-rand = "0.10.0"
-assert_cmd = "2.2.0"
+assert_cmd = "2.2.2"
 predicates = "3.1.4"
+nfs3_client = { version = "0.10", features = ["tokio"] }
+libc = "0.2"
 
 [profile.release]
 strip = true  # Automatically strip symbols from the binary.
@@ -74,3 +108,7 @@ opt-level = "z"  # Optimize for size.
 lto = true # Link time optimizations
 panic = "abort" # Saves binary size on removing backtrace data on panic
 
+# Opens a real window: cargo test --features inspection --test window
+[[test]]
+name = "window"
+required-features = ["inspection"]

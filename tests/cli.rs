@@ -8,21 +8,21 @@ use std::time::Duration;
 
 #[test]
 fn test_cli_help() {
-    let mut cmd = Command::cargo_bin("quick-serve").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
     cmd.arg("--help");
     cmd.assert().success().stdout(predicate::str::contains("Usage: quick-serve"));
 }
 
 #[test]
 fn test_gui_cli_help() {
-    let mut cmd = Command::cargo_bin("quick-serve-gui").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve-gui"));
     cmd.arg("--help");
     cmd.assert().success().stdout(predicate::str::contains("Usage: quick-serve"));
 }
 
 #[test]
 fn test_version() {
-    let mut cmd = Command::cargo_bin("quick-serve").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
     cmd.arg("--version");
     cmd.assert().success().stdout(predicate::str::contains("quick-serve"));
 }
@@ -31,14 +31,14 @@ fn test_version() {
 
 #[test]
 fn test_unknown_flag_rejected() {
-    let mut cmd = Command::cargo_bin("quick-serve").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
     cmd.arg("--this-flag-does-not-exist");
     cmd.assert().failure().stderr(predicate::str::contains("unexpected argument"));
 }
 
 #[test]
 fn test_no_server_specified_exits_with_message() {
-    let mut cmd = Command::cargo_bin("quick-serve").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
     cmd.arg("--headless");
     cmd.assert()
         .code(2)
@@ -50,10 +50,7 @@ fn test_no_server_specified_exits_with_message() {
 /// Spawns quick-serve with the given args, waits briefly for startup log lines
 /// to appear, then kills the process and returns stdout.
 fn capture_startup_output(args: &[&str]) -> String {
-    let bin = std::env::var("CARGO_BIN_EXE_quick-serve")
-        .unwrap_or_else(|_| "target/debug/quick-serve".into());
-
-    let mut child = std::process::Command::new(&bin)
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_quick-serve"))
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
