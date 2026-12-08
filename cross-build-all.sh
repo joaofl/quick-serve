@@ -37,8 +37,8 @@ for target in "${TARGETS[@]}"; do
     cross build --release --target "$target"
 done
 
-# Run tests inside the cross container so all protocol clients (tftp, wget, curl)
-# are available via the pre-build step in Cross.toml.
+# The tests need no external tools: each protocol is exercised by a client
+# built into the end-to-end test suite.
 echo; echo "########################################################################################"
 echo "Running tests..."; echo
 cross test
