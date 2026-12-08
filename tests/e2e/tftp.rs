@@ -202,3 +202,86 @@ fn accepts_uploads_when_allowed() {
     server.wait_for("uploaded uploaded.bin", Duration::from_secs(5));
     assert!(fixture.read("uploaded.bin") == content, "uploaded file differs");
 }
+
+const OP_OACK: u16 = 6;
+
+/// Downloads a file asking for the given block size and window size (RFC 2348,
+/// RFC 7440) and the transfer size (RFC 2349): returns the data, the options
+/// the server accepted, and the largest block received
+fn tftp_get_with_options(port: u16, file: &str, blksize: usize, windowsize: u16) -> (Vec<u8>, Vec<(String, String)>, usize) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut rrq = request_packet(OP_RRQ, file);
+    for (name, value) in [("blksize", blksize.to_string()), ("windowsize", windowsize.to_string()), ("tsize", "0".to_string())] {
+        rrq.extend_from_slice(name.as_bytes());
+        rrq.push(0);
+        rrq.extend_from_slice(value.as_bytes());
+        rrq.push(0);
+    }
+    socket.send_to(&rrq, ("127.0.0.1", port)).unwrap();
+
+    let mut buf = vec![0u8; 4 + blksize];
+    // The server first acknowledges the options
+    let (n, server) = socket.recv_from(&mut buf).unwrap();
+    assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), OP_OACK, "expected an OACK, got {:?}", &buf[..n.min(20)]);
+    let fields: Vec<String> = buf[2..n].split(|b| *b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned()).collect();
+    let accepted: Vec<(String, String)> = fields.chunks(2).map(|c| (c[0].clone(), c[1].clone())).collect();
+    let ack = |block: u16| {
+        let mut p = OP_ACK.to_be_bytes().to_vec();
+        p.extend_from_slice(&block.to_be_bytes());
+        socket.send_to(&p, server).unwrap();
+    };
+    ack(0);
+
+    let mut data = Vec::new();
+    let mut expected: u16 = 1;
+    let mut largest = 0;
+    loop {
+        let (n, from) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(from, server);
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), OP_DATA);
+        let block = u16::from_be_bytes([buf[2], buf[3]]);
+        if block != expected {
+            // Out of order: ask for the window again from the last good block
+            ack(expected.wrapping_sub(1));
+            continue;
+        }
+        data.extend_from_slice(&buf[4..n]);
+        largest = largest.max(n - 4);
+        expected = expected.wrapping_add(1);
+        let last = n - 4 < blksize;
+        // Acknowledge each full window, and the end
+        if last || block.is_multiple_of(windowsize) {
+            ack(block);
+        }
+        if last {
+            return (data, accepted, largest);
+        }
+    }
+}
+
+#[test]
+fn negotiates_bigger_blocks_and_windows() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+    let expected = fixture.read("data.bin");
+
+    let (data, accepted, largest) = tftp_get_with_options(port, "data.bin", 1468, 16);
+    assert!(data == expected, "downloaded file differs");
+    let get = |name: &str| accepted.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    assert_eq!(get("blksize"), Some("1468"));
+    assert_eq!(get("windowsize"), Some("16"));
+    assert_eq!(get("tsize"), Some(expected.len().to_string().as_str()), "the server tells the size");
+    assert_eq!(largest, 1468, "the blocks have the negotiated size");
+}
+
+#[test]
+fn serves_large_blocks() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    // The largest block size TFTP allows; on loopback, no fragmentation issue
+    let (data, _, largest) = tftp_get_with_options(port, "data.bin", 65464, 4);
+    assert!(data == fixture.read("data.bin"), "downloaded file differs");
+    assert_eq!(largest, 65464);
+}
