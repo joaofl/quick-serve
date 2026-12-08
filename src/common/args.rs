@@ -62,7 +62,7 @@ pub struct Cli {
     )] pub boot_file: Option<String>,
 
     #[arg(
-        help = "Ask HTTP and FTP clients for this user and password (TFTP has no login)",
+        help = "Ask HTTP (and WebDAV) and FTP clients for this user and password (TFTP and NFS have no login)",
         long, required = false,
         value_name = "USER:PASSWORD",
         require_equals = true,
