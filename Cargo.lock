@@ -3968,6 +3968,7 @@ dependencies = [
  "assert_cmd",
  "async-tftp",
  "async-trait",
+ "base64",
  "bytes",
  "chrono",
  "clap",
