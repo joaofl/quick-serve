@@ -238,9 +238,12 @@ The window closes when the tests end; with `QUICK_SERVE_E2E_KEEP=1`, it stays op
   to let an AI agent try a change. It listens on a local port, so it is off by default.
 - **Settings**: the window keeps its settings in the user's data folder; set `QUICK_SERVE_SETTINGS`
   to a file path to keep them elsewhere (e.g. a portable setup, or tests).
+- **Windows, from Linux**: `./check-windows.sh` runs clippy for Windows and the tests under Wine, in a
+  container (Podman or Docker), to catch what only breaks there before CI does.
 - **Releases**: pushing a version tag (`git tag v0.5.0 && git push origin v0.5.0`) builds the binaries
-  for every platform and publishes them as a GitHub release (`.github/workflows/release.yml`). Run by
-  hand from the Actions tab, it only builds them. Publishing to crates.io stays a `cargo publish`.
+  for every platform, publishes them as a GitHub release, and publishes the crate on crates.io
+  (`.github/workflows/release.yml`, with the `CARGO_REGISTRY_TOKEN` secret). Run by hand from the
+  Actions tab, it only builds them.
 
 ## Roadmap
 
