@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="528" height="172" viewBox="0 0 528 172">
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <!-- speed lines -->
+    <g stroke="#2f81f7" stroke-width="5" opacity="0.85">
+      <line x1="16" y1="60" x2="28" y2="60"/>
+      <line x1="8" y1="74" x2="28" y2="74"/>
+      <line x1="18" y1="88" x2="28" y2="88"/>
+    </g>
+    <!-- the glass, as the "v" -->
+    <path d="M408.6875 61.0 L448.6875 61.0 L428.6875 91 Z" fill="none" stroke="#2f81f7" stroke-width="4.5"/>
+    <path d="M414.0208333333333 67.0 L443.3541666666667 67.0 L428.6875 88 Z" fill="#f0883e"/>
+    <line x1="428.6875" y1="91" x2="428.6875" y2="102" stroke="#2f81f7" stroke-width="4.5"/>
+    <line x1="417.6875" y1="103" x2="439.6875" y2="103" stroke="#2f81f7" stroke-width="4.5"/>
+    <line x1="431.6875" y1="81" x2="454.6875" y2="39.0" stroke="#cbd5e1" stroke-width="2.5"/>
+    <circle cx="456.6875" cy="35.0" r="6" fill="#f0883e"/>
+    <!-- the tray, and the hand under it -->
+    <rect x="280.375" y="106" width="228.21875" height="7" rx="3.5" fill="#cbd5e1"/>
+    <g transform="translate(339.234375 42.45) scale(0.85)">
+      <path d="M44 83 H86 Q88 93 81 99 L89 112 H70 L66 105 Q50 99 44 83 Z" fill="#cbd5e1"/>
+      <path d="M68 115 H91 L97 126 H73 Z" fill="#cbd5e1"/>
+    </g>
+  </g>
+  <g font-family="Open Sans, sans-serif" font-size="80">
+    <text x="40" y="104" font-weight="700" fill="#e2e8f0">quick</text>
+    <text x="294.375" y="104" font-weight="300" fill="#2f81f7">ser</text>
+    <text x="450.6875" y="104" font-weight="300" fill="#2f81f7">e</text>
+  </g>
+</svg>
