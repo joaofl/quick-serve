@@ -164,6 +164,9 @@ fn refuses_an_address_leased_to_another_client() {
 
 #[test]
 fn needs_a_specific_address() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::spawn(fixture.path(), "0.0.0.0", &[arg("dhcp", free_udp_port())]);
     let status = server.wait_exit(Duration::from_secs(10)).expect("quick-serve should exit");
@@ -199,6 +202,9 @@ fn hands_out_a_custom_range() {
 
 #[test]
 fn rejects_a_range_outside_the_subnet() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::spawn(fixture.path(), "127.0.0.1", &[arg("dhcp", free_udp_port()), "--dhcp-range=10.0.0.1-10.0.0.9".into()]);
     let status = server.wait_exit(Duration::from_secs(10)).expect("quick-serve should exit");

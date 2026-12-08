@@ -43,6 +43,9 @@ fn prints_the_reachable_urls() {
 
 #[test]
 fn exits_after_max_transfers() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let fixture = Fixture::new();
     let port = free_tcp_port();
     let mut server = Server::start(fixture.path(), &[arg("http", port), "--max-transfers=2".into()]);
@@ -60,6 +63,9 @@ fn exits_after_max_transfers() {
 
 #[test]
 fn exits_after_the_timeout() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let fixture = Fixture::new();
     let started = Instant::now();
     let mut server = Server::start(fixture.path(), &[arg("tftp", free_udp_port()), "--timeout=1".into()]);
@@ -72,6 +78,9 @@ fn exits_after_the_timeout() {
 
 #[test]
 fn fails_when_the_port_is_in_use() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let fixture = Fixture::new();
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = blocker.local_addr().unwrap().port();
@@ -84,6 +93,9 @@ fn fails_when_the_port_is_in_use() {
 
 #[test]
 fn fails_when_the_folder_does_not_exist() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let mut server = Server::spawn(std::path::Path::new("/does/not/exist"), "127.0.0.1", &[arg("http", free_tcp_port())]);
     let status = server.wait_exit(Duration::from_secs(10)).expect("quick-serve should exit");
     assert_eq!(status.code(), Some(1), "{}", server.output());

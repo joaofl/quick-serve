@@ -1,4 +1,8 @@
 //! Runs the real `quick-serve` binary and serves a folder of test files.
+//!
+//! With `QUICK_SERVE_E2E=gui`, the same tests run against the window
+//! instead: `quick-serve-gui`, which starts the servers given on its command
+//! line, with its UI running. It needs a display (`xvfb-run` gives one).
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -7,7 +11,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a server may take to start
-const START_TIMEOUT: Duration = Duration::from_secs(15);
+fn start_timeout() -> Duration {
+    // A window takes longer, more so with software rendering
+    Duration::from_secs(if in_window() { 60 } else { 15 })
+}
+
+/// Whether the servers run in the window (`QUICK_SERVE_E2E=gui`)
+pub fn in_window() -> bool {
+    std::env::var("QUICK_SERVE_E2E").is_ok_and(|v| v == "gui")
+}
+
+/// For tests of the headless process itself (exit codes, `-n`, `-t`):
+/// whether to skip it, as it does not apply to the window
+pub fn headless_only() -> bool {
+    if in_window() {
+        eprintln!("Skipped with the window: it is about the headless process");
+    }
+    in_window()
+}
 
 /// Deterministic pseudo-random bytes (xorshift), so failures are reproducible
 pub fn test_data(len: usize, seed: u64) -> Vec<u8> {
@@ -69,6 +90,8 @@ pub fn free_udp_port() -> u16 {
 pub struct Server {
     child: Child,
     output: Arc<Mutex<String>>,
+    /// Where the window keeps its settings: not the user's
+    _settings: Option<tempfile::TempDir>,
 }
 
 impl Server {
@@ -76,15 +99,28 @@ impl Server {
     /// (e.g. `--http=8080`), and waits until all its servers are running.
     pub fn start(dir: &Path, args: &[String]) -> Server {
         let mut server = Server::spawn(dir, "127.0.0.1", args);
-        server.wait_for("available at", START_TIMEOUT);
+        server.wait_for("available at", start_timeout());
         server
     }
 
     /// Starts quick-serve without waiting for it
     pub fn spawn(dir: &Path, bind_ip: &str, args: &[String]) -> Server {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
-        cmd.arg("--headless")
-            .arg(format!("--serve-dir={}", dir.display()))
+        let mut settings = None;
+        let mut cmd = if in_window() {
+            let Some(gui) = option_env!("CARGO_BIN_EXE_quick-serve-gui") else {
+                panic!("quick-serve-gui is not built: it needs the ui feature");
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut cmd = Command::new(gui);
+            cmd.env("QUICK_SERVE_SETTINGS", dir.path().join("settings.ron"));
+            settings = Some(dir);
+            cmd
+        } else {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_quick-serve"));
+            cmd.arg("--headless");
+            cmd
+        };
+        cmd.arg(format!("--serve-dir={}", dir.display()))
             .arg(format!("--bind-ip={}", bind_ip))
             .args(args)
             .stdout(Stdio::piped())
@@ -106,7 +142,7 @@ impl Server {
             });
         }
 
-        Server { child, output }
+        Server { child, output, _settings: settings }
     }
 
     /// Everything the server printed so far

@@ -89,6 +89,12 @@ jobs:
     - name: Test the window
       run: xvfb-run -a -s "-screen 0 1280x1024x24" cargo test --features inspection --test window -- --nocapture
 
+    # Every end-to-end test again, with the servers run by the window
+    - name: End-to-end tests through the window
+      env:
+        QUICK_SERVE_E2E: gui
+      run: xvfb-run -a -s "-screen 0 1280x1024x24" cargo test --test e2e -- --test-threads=4
+
     - name: Keep the screenshot
       if: always()
       uses: actions/upload-artifact@v4

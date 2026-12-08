@@ -98,6 +98,8 @@ pub struct UI {
     settings: Settings,
     /// Whether each server was asked to run, indexed by `Protocol::index()`
     enabled: [bool; PROTOCOL_LIST.len()],
+    /// Whether the addresses of each running server were logged
+    announced: [bool; PROTOCOL_LIST.len()],
     interfaces: Vec<LocalAddr>,
     log_protocols: [bool; PROTOCOL_LIST.len()],
     log_general: bool,
@@ -179,6 +181,7 @@ impl UI {
         let mut ui = UI {
             settings,
             enabled: [false; PROTOCOL_LIST.len()],
+            announced: [false; PROTOCOL_LIST.len()],
             interfaces: net::local_ipv4_addrs(),
             log_protocols: [true; PROTOCOL_LIST.len()],
             log_general: true,
@@ -308,9 +311,16 @@ impl UI {
     /// Switches off the servers that failed to start
     fn sync_with_servers(&mut self) {
         for p in PROTOCOL_LIST {
-            if self.enabled[p.index()] && stats::stats(p).state() == ServerState::Failed {
+            let state = stats::stats(p).state();
+            if self.enabled[p.index()] && state == ServerState::Failed {
                 self.stop(p);
             }
+            // Say where it can be reached, once it is up
+            let up = self.enabled[p.index()] && state == ServerState::Running;
+            if up && !self.announced[p.index()] {
+                crate::servers::server::log_reachable_urls(p, &self.settings.bind_ip, self.settings.ports[p.index()]);
+            }
+            self.announced[p.index()] = up;
         }
     }
 

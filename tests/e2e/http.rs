@@ -347,6 +347,9 @@ fn asks_for_a_login_when_set() {
 
 #[test]
 fn rejects_a_malformed_login() {
+    if crate::harness::headless_only() {
+        return;
+    }
     let fixture = Fixture::new();
     let port = free_tcp_port();
     let mut server = Server::spawn(fixture.path(), "127.0.0.1", &[arg("http", port), "--auth=nopassword".into()]);
