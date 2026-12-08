@@ -1,24 +1,38 @@
-[![Build Status](https://github.com/joaofl/quick-serve/actions/workflows/rust.yml/badge.svg)](https://github.com/joaofl/quick-serve/actions/workflows/rust.yml)
-[![crates.io](https://img.shields.io/crates/v/quick-serve.svg)](https://crates.io/crates/quick-serve)
-![](https://tokei.rs/b1/github/joaofl/quick-serve?category=code)
-[![](https://deps.rs/repo/github/joaofl/quick-serve/status.svg)](https://deps.rs/repo/github/joaofl/quick-serve)
-
-<p align="center"> 
-  <p align="center"> <img src="media/logo.png" alt="Logo" width="500"/> </p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/logo-dark.png">
+    <img src="media/logo.png" alt="quick-serve" width="520">
+  </picture>
 </p>
-
-# Quick-serve
-No setup, zero-config, multi-platform, multi-protocol, standalone server for developers or whoever wants to promptly 
-serve some files over the network.
-
-It can be used both headless or for an even more friendly experience, it can be used with a GUI:
-
-<!-- ![alt text](media/screenshot.png "Screenshot") -->
 
 <p align="center">
-  <img src="media/screenshoot-light.png" alt="Screenshot" width="350"/>
-  <img src="media/screenshoot-dark.png" alt="Screenshot" width="350"/>
+  <b>Serve a folder over HTTP, FTP and TFTP, and give a board an address over DHCP, in one command.</b><br>
+  Zero config, a single binary, with or without a GUI, on Linux, Windows and macOS.
 </p>
+
+<p align="center">
+  <a href="https://github.com/joaofl/quick-serve/actions/workflows/rust.yml"><img src="https://github.com/joaofl/quick-serve/actions/workflows/rust.yml/badge.svg" alt="Build status"></a>
+  <a href="https://crates.io/crates/quick-serve"><img src="https://img.shields.io/crates/v/quick-serve.svg" alt="crates.io"></a>
+  <a href="https://deps.rs/repo/github/joaofl/quick-serve"><img src="https://deps.rs/repo/github/joaofl/quick-serve/status.svg" alt="Dependencies"></a>
+  <img src="https://img.shields.io/crates/l/quick-serve.svg" alt="MIT license">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/screenshot-dark.png">
+    <img src="media/screenshot-light.png" alt="The quick-serve window: a card per server, and the log of what was served" width="720">
+  </picture>
+</p>
+
+## Quick start
+
+```sh
+cargo install quick-serve
+
+quick-serve --http                # serve this folder on http://127.0.0.1:8080/
+quick-serve -b=0.0.0.0 --http     # ... to the whole network
+quick-serve-gui                   # or pick everything in the window
+```
 
 ## Motivation
 
@@ -34,107 +48,179 @@ multiple protocols, was headless, and supported various platforms. Unlike many d
 Windows or Linux, with or without a UI, my app aims to bridge the gap by offering a versatile, multi-platform, and 
 protocol-agnostic solution.
 
+## Features
+
+| | |
+|---|---|
+| **HTTP** | Directory listings (or `index.html` when present), streaming of large files, resumable downloads (`Range`, e.g. `wget -c`, `curl -C -`), `HEAD`, content types, and an access log. |
+| **TFTP** | For bootloaders: a log line per transfer. |
+| **FTP** | Anonymous, passive mode. |
+| **DHCP** | Hands out addresses in the subnet of the interface it serves on (`.100` to `.199`, or the pool you choose), with that interface as the router. Meant for a point-to-point link to a target board. |
+| **Uploads** | Off by default: every server is read-only. With `-u` (or *Allow uploads* in the window), clients can upload over HTTP (`PUT`, e.g. `curl -T file http://host:8080/`, or the upload button of the listing, which also takes files dropped on the page), FTP and TFTP. |
+| **Scripting** | Exit after a number of transferred files (`-n`) or a timeout (`-t`), with a summary of what was served. The reachable URLs are printed, one per interface when bound to `0.0.0.0`. |
+
+### The window
+
+- A card per server: switch it on and off, see its status, address and counters, copy or open its URL.
+- Pick the interface to serve on from a list; type a folder with completion of its subfolders, browse for
+  one, or drop one on the window.
+- A color-coded log, filtered by level, protocol and text, that can be copied.
+- Light and dark themes, zoom, and settings remembered between runs.
+- Options given on the command line (`quick-serve-gui -d=images --http`) override the saved settings,
+  and the servers named start with the window.
+
+Shortcuts: <kbd>Ctrl</kbd>+<kbd>O</kbd> choose a folder, <kbd>Ctrl</kbd>+<kbd>Q</kbd> quit,
+<kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> zoom.
+
 ## Usage
 
-```shell
+```
 Options:
-      --headless          Headless
-  -b, --bind-ip=<IP>      Bind IP [default: 127.0.0.1]
-  -d, --serve-dir=<PATH>  Directory to serve [default: /tmp/]
-  -v, --verbose...        Verbose logging
-      --http[=<PORT>]     Start the HTTP server [default port: 8080]
-      --ftp[=<PORT>]      Start the FTP server [default port: 2121]
-      --tftp[=<PORT>]     Start the TFTP server [default port: 6969]
-      --dhcp[=<PORT>]     Start the DHCP server [default port: 6767]
-  -h, --help              Print help (see more with '--help')
-  -V, --version           Print version
+      --headless                 Headless
+  -b, --bind-ip=<IP>             Bind IP [default: 127.0.0.1]
+  -d, --serve-dir=<PATH>         Directory to serve [default: .]
+  -v, --verbose...               Verbose logging (-vv to include libraries)
+  -u, --upload                   Let clients upload files (HTTP PUT, FTP, TFTP)
+      --dhcp-range=<FIRST-LAST>  Addresses the DHCP server hands out, e.g. 100-150 or 10.0.0.100-10.0.0.150 [default: .100-.199 of the bind IP's /24]
+  -t, --timeout=<SECS>           Stop serving and exit after SECS seconds
+  -n, --max-transfers=<N>        Stop serving and exit after N files were transferred
+      --http[=<PORT>]            Start the HTTP server [default port: 8080]
+      --ftp[=<PORT>]             Start the FTP server [default port: 2121]
+      --tftp[=<PORT>]            Start the TFTP server [default port: 6969]
+      --dhcp[=<PORT>]            Start the DHCP server [default port: 6767]
+  -h, --help                     Print help (see more with '--help')
+  -V, --version                  Print version
 ```
 
+`quick-serve` runs headless; `quick-serve-gui` opens the window (or runs headless with `--headless`).
+The default ports are above 1024, so no privileges are needed; standard ports (`--tftp=69`,
+`--dhcp=67`) need `sudo` on Linux.
 
-## Build Dependencies
-
-### Fedora
-```sh
-sudo dnf install glibc2-devel atk-devel cairo-devel pango-devel gdk-pixbuf2-devel gtk3-devel gcc cmake clang clang-libs
-```
-
-### Ubuntu
-```sh
-sudo apt install libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf2.0-dev libgtk-3-dev build-essential
-```
-
-## Install latest and run
+### Examples
 
 ```sh
-cargo install quick-serve
-quick-serve
+# Serve a kernel image over TFTP on the standard port, and exit once it was fetched
+sudo quick-serve -d=build/images -b=0.0.0.0 --tftp=69 -n=1
+
+# Give a board on a direct link an address, and serve its files
+quick-serve -d=images -b=192.168.10.1 --dhcp --tftp --http
+
+# ... handing out only 192.168.10.50 to 192.168.10.59
+quick-serve -b=192.168.10.1 --dhcp --dhcp-range=50-59
+
+# Collect logs from a board: let it upload over TFTP or HTTP
+quick-serve -d=logs -b=0.0.0.0 --tftp --http --upload
+curl -T dmesg.txt http://192.168.10.1:8080/
+
+# Share a folder for 10 minutes
+quick-serve -d="$HOME/Downloads" -b=0.0.0.0 --http -t=600
+
+# Open the window with HTTP already running
+quick-serve-gui -d="$HOME/Downloads" -b=0.0.0.0 --http
 ```
 
-## Build and run from source
+## Build from source
 
 ```sh
 git clone https://github.com/joaofl/quick-serve.git
 cd quick-serve
-cargo run --release
+cargo run --release --bin quick-serve-gui
 ```
 
-The `ui` is optional and can be refrained from compilation with:
+Only a Rust toolchain is needed: no system libraries. On Linux, the folder dialog goes through the
+desktop portal (`xdg-desktop-portal`, part of GNOME and KDE).
+
+Without the GUI (a smaller binary, e.g. for a server or a board):
 
 ```sh
 cargo build --release --no-default-features
 ```
 
-Even if it is compiled, the UI can still be disabled at runtime.
+### Cross-compiling
 
-## Using cross:
+With [cross](https://github.com/cross-rs/cross) and Docker or Podman:
 
-- Install Docker
-- Install Cross
-```bash
-cargo install cross --git https://github.com/cross-rs/cross
-```
-
-- Build
 ```sh
+cargo install cross --git https://github.com/cross-rs/cross
 ./cross-build-all.sh
 ```
 
-## Test
+## Tests
 
 ```sh
-sudo apt install wget tftp-hpa
-cargo build
 cargo test
 ```
 
-## Implementation Goals
+Besides unit tests, this runs:
 
-### Supported Protocols
-- [x] FTP
-- [x] HTTP
-- [x] TFTP
-- [x] DHCP
-- [ ] HTTPS
-- [ ] SFTP
-- [ ] NFS
-- [ ] SAMBA
+- End-to-end tests of every server (`tests/e2e`): they start the real `quick-serve` binary and talk
+  to it with small HTTP, FTP, TFTP and DHCP clients built into the tests.
+- UI tests (`tests/ui.rs`): the app's UI code runs in a simulated window, in memory
+  ([egui_kittest](https://crates.io/crates/egui_kittest)), and is used the way a person would,
+  through its accessibility tree: clicking switches, typing in fields, reading what is shown, with
+  the real servers behind it. No window opens, so they do not cover the OS side: window creation,
+  the folder dialog, the clipboard.
 
-### Interface
-- [x] Command line
-- [x] Local interface
-- [ ] Web interface
-- [ ] Terminal interface
+No external tools, containers, display or privileges are needed: everything runs on `127.0.0.1`.
+CI runs them on Linux, Windows and macOS.
 
-### Functionalities
-- [ ] Serve `n` files and exit
-- [ ] Serve for `t` seconds and exit
-- [ ] Show number of files being served
-- [ ] Report transfer rate
-- [ ] Report transferred files
-- [ ] Show statistics when exit
-- [ ] Color-code logs according to protocol
-- [ ] Add log filtering options
+The real window is covered by a smoke test (`tests/window.rs`): it starts `quick-serve-gui`, which
+opens an OS window, and drives it over egui's inspection protocol: it switches HTTP on, downloads a
+file, takes a screenshot, and quits with <kbd>Ctrl</kbd>+<kbd>Q</kbd>. It needs a display (on Linux
+without one, run it under `xvfb-run`):
 
-## TODO
-- [x] Fix excessive CPU usage when using the UI
-- [x] Refine on each protocol's specific logs
+```sh
+cargo test --features inspection --test window
+```
+
+## Development
+
+- **Screenshots**: the ones above are rendered from the app's UI code, offscreen. To update them (needs a GPU or
+  a software Vulkan driver, and the default ports free):
+  ```sh
+  cargo test --test ui -- --ignored screenshots
+  ```
+- **Logo and icon**: drawn by `media/make-logo.py` (needs ImageMagick, Pillow and the Open Sans font):
+  ```sh
+  python3 media/make-logo.py
+  ```
+- **Inspection**: built with `--features inspection` and run with `EGUI_INSPECTION=1`, the window can
+  be seen and driven by tools such as [egui_mcp](https://github.com/rerun-io/kittest_inspector), e.g.
+  to let an AI agent try a change. It listens on a local port, so it is off by default.
+- **Settings**: the window keeps its settings in the user's data folder; set `QUICK_SERVE_SETTINGS`
+  to a file path to keep them elsewhere (e.g. a portable setup, or tests).
+
+## Roadmap
+
+### Protocols
+- ✅ HTTP
+- ✅ FTP
+- ✅ TFTP
+- ✅ DHCP
+- ⬜ HTTPS
+- ⬜ SFTP
+- ⬜ NFS
+- ⬜ SAMBA
+
+### Interfaces
+- ✅ Command line
+- ✅ Window
+- ⬜ Web interface
+- ⬜ Terminal interface
+
+### Functionality
+- ✅ Serve `n` files and exit
+- ✅ Serve for `t` seconds and exit
+- ✅ Transfer rate, counters and a summary on exit
+- ✅ Color-coded, filterable logs
+- ✅ Uploads (HTTP, FTP, TFTP), off by default
+- ✅ Choose the DHCP pool
+- ⬜ Choose DHCP options (DNS, boot file for PXE)
+
+## Author
+
+Made by [João Loureiro](https://github.com/joaofl). Issues and pull requests are welcome.
+
+## License
+
+[MIT](LICENSE)
