@@ -26,9 +26,17 @@
 
 ## Quick start
 
-```sh
-cargo install quick-serve
+Download `quick-serve` and `quick-serve-gui` for Linux (x86_64, arm64, armv7, armv6), Windows or macOS
+from the [latest release](https://github.com/joaofl/quick-serve/releases/latest), or:
 
+```sh
+cargo binstall quick-serve        # the same binaries, with cargo-binstall
+cargo install quick-serve         # or build them
+```
+
+Then:
+
+```sh
 quick-serve --http                # serve this folder on http://127.0.0.1:8080/
 quick-serve -b=0.0.0.0 --http     # ... to the whole network
 quick-serve-gui                   # or pick everything in the window
@@ -52,20 +60,26 @@ protocol-agnostic solution.
 
 | | |
 |---|---|
-| **HTTP** | Directory listings (or `index.html` when present), streaming of large files, resumable downloads (`Range`, e.g. `wget -c`, `curl -C -`), `HEAD`, content types, and an access log. |
-| **TFTP** | For bootloaders: a log line per transfer. |
-| **FTP** | Anonymous, passive mode. |
-| **DHCP** | Hands out addresses in the subnet of the interface it serves on (`.100` to `.199`, or the pool you choose), with that interface as the router. Meant for a point-to-point link to a target board. |
+| **HTTP** | Directory listings (or `index.html` when present), a folder as a zip file (*Download all as zip*, or `?zip` after a folder's URL), streaming of large files, resumable and partial downloads (`Range`, one range or several, e.g. `wget -c`, `curl -C -`, download managers), `HEAD`, content types, and an access log. |
+| **TFTP** | For bootloaders: bigger blocks and windows when the client asks for them (`blksize`, `windowsize`, `tsize`, as U-Boot and iPXE do), for much faster transfers. A log line per transfer. |
+| **FTP** | Passive mode; anonymous, or with a login. |
+| **DHCP** | Hands out addresses in the subnet of the interface it serves on (`.100` to `.199`, or the pool you choose), with that interface as the router. Meant for a point-to-point link to a target board. Leases are logged. |
+| **Network boot** | With `--boot-file`, DHCP tells clients what to boot and where from (options 66 and 67, and the BOOTP fields): PXE, iPXE and U-Boot (`dhcp`) then fetch it over TFTP. |
 | **Uploads** | Off by default: every server is read-only. With `-u` (or *Allow uploads* in the window), clients can upload over HTTP (`PUT`, e.g. `curl -T file http://host:8080/`, or the upload button of the listing, which also takes files dropped on the page), FTP and TFTP. |
+| **Login** | Off by default. With `--auth=USER:PASSWORD` (or *Login* in the window), HTTP (Basic authentication) and FTP ask for it. It is sent in clear text, so it keeps out the curious, not an attacker on the network. |
 | **Scripting** | Exit after a number of transferred files (`-n`) or a timeout (`-t`), with a summary of what was served. The reachable URLs are printed, one per interface when bound to `0.0.0.0`. |
 
 ### The window
 
 - A card per server: switch it on and off, see its status, address and counters, copy or open its URL.
+- The transfers in progress: who gets or sends what, how far along, how fast.
 - Pick the interface to serve on from a list; type a folder with completion of its subfolders, browse for
   one, or drop one on the window.
 - A color-coded log, filtered by level, protocol and text, that can be copied.
 - Light and dark themes, zoom, and settings remembered between runs.
+- An icon in the system tray: closing the window while serving keeps serving, and the icon brings
+  the window back (or stops the servers, or quits). On Linux it needs a desktop that shows tray icons
+  (KDE, Xfce, ..., GNOME with the AppIndicator extension); without one, closing the window quits.
 - Options given on the command line (`quick-serve-gui -d=images --http`) override the saved settings,
   and the servers named start with the window.
 
@@ -82,6 +96,8 @@ Options:
   -v, --verbose...               Verbose logging (-vv to include libraries)
   -u, --upload                   Let clients upload files (HTTP PUT, FTP, TFTP)
       --dhcp-range=<FIRST-LAST>  Addresses the DHCP server hands out, e.g. 100-150 or 10.0.0.100-10.0.0.150 [default: .100-.199 of the bind IP's /24]
+      --boot-file=<FILE>         File the DHCP server tells clients to boot (network boot), fetched over TFTP from the served folder
+      --auth=<USER:PASSWORD>     Ask HTTP and FTP clients for this user and password (TFTP has no login)
   -t, --timeout=<SECS>           Stop serving and exit after SECS seconds
   -n, --max-transfers=<N>        Stop serving and exit after N files were transferred
       --http[=<PORT>]            Start the HTTP server [default port: 8080]
@@ -108,12 +124,16 @@ quick-serve -d=images -b=192.168.10.1 --dhcp --tftp --http
 # ... handing out only 192.168.10.50 to 192.168.10.59
 quick-serve -b=192.168.10.1 --dhcp --dhcp-range=50-59
 
+# Boot a board over the network: it gets an address, and is told to fetch zImage over TFTP
+sudo quick-serve -d=build/images -b=192.168.10.1 --dhcp=67 --tftp=69 --boot-file=zImage
+
 # Collect logs from a board: let it upload over TFTP or HTTP
 quick-serve -d=logs -b=0.0.0.0 --tftp --http --upload
 curl -T dmesg.txt http://192.168.10.1:8080/
 
-# Share a folder for 10 minutes
-quick-serve -d="$HOME/Downloads" -b=0.0.0.0 --http -t=600
+# Share a folder for 10 minutes, with a password; it can be fetched whole as a zip
+quick-serve -d="$HOME/Downloads" -b=0.0.0.0 --http -t=600 --auth=guest:s3cret
+curl -u guest:s3cret -o downloads.zip "http://192.168.10.1:8080/?zip"
 
 # Open the window with HTTP already running
 quick-serve-gui -d="$HOME/Downloads" -b=0.0.0.0 --http
@@ -135,6 +155,8 @@ Without the GUI (a smaller binary, e.g. for a server or a board):
 ```sh
 cargo build --release --no-default-features
 ```
+
+With the window but without the tray icon: `--no-default-features --features ui`.
 
 ### Cross-compiling
 
@@ -189,6 +211,9 @@ cargo test --features inspection --test window
   to let an AI agent try a change. It listens on a local port, so it is off by default.
 - **Settings**: the window keeps its settings in the user's data folder; set `QUICK_SERVE_SETTINGS`
   to a file path to keep them elsewhere (e.g. a portable setup, or tests).
+- **Releases**: pushing a version tag (`git tag v0.5.0 && git push origin v0.5.0`) builds the binaries
+  for every platform and publishes them as a GitHub release (`.github/workflows/release.yml`). Run by
+  hand from the Actions tab, it only builds them. Publishing to crates.io stays a `cargo publish`.
 
 ## Roadmap
 
@@ -198,9 +223,15 @@ cargo test --features inspection --test window
 - ✅ TFTP
 - ✅ DHCP
 - ⬜ HTTPS
-- ⬜ SFTP
-- ⬜ NFS
-- ⬜ SAMBA
+- ⬜ SFTP: feasible in pure Rust ([russh](https://crates.io/crates/russh) and
+  [russh-sftp](https://crates.io/crates/russh-sftp)), with a host key made on the first run
+- ⬜ NFS: NFSv3 is feasible in pure Rust ([nfsserve](https://crates.io/crates/nfsserve)), e.g. for a
+  board's root file system (`nfsroot=...,tcp,v3,port=...,mountport=...`); no portmapper, so the
+  ports are given when mounting
+- ⬜ WebDAV: mount the folder as a drive on Windows, macOS and Linux, over the HTTP server
+  ([dav-server](https://crates.io/crates/dav-server)); the practical stand-in for SMB
+- ⬜ SMB: there is no SMB server library in Rust yet (only clients); it would mean depending on
+  Samba, so not planned
 
 ### Interfaces
 - ✅ Command line
@@ -215,7 +246,15 @@ cargo test --features inspection --test window
 - ✅ Color-coded, filterable logs
 - ✅ Uploads (HTTP, FTP, TFTP), off by default
 - ✅ Choose the DHCP pool
-- ⬜ Choose DHCP options (DNS, boot file for PXE)
+- ✅ Network boot: the DHCP boot file (PXE, iPXE, U-Boot)
+- ✅ Faster TFTP: block size and window size negotiation
+- ✅ A login for HTTP and FTP
+- ✅ A folder as a zip file
+- ✅ Several ranges in one HTTP request
+- ✅ Transfers in progress, in the window
+- ✅ Tray icon
+- ✅ Prebuilt binaries for every release
+- ⬜ More DHCP options (DNS, ...)
 
 ## Author
 
