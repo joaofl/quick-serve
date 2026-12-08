@@ -23,7 +23,7 @@ use std::task::{Context, Poll};
 
 use super::server::{bind_error, Credentials, ServeConfig, Shutdown};
 use crate::QuickServeResult;
-use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -314,7 +314,10 @@ async fn serve_file(
     let range = match req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()) {
         None => None,
         Some(header) => match parse_range(header, file_len) {
-            RangeResult::Satisfiable(start, end) => Some((start, end)),
+            RangeResult::Satisfiable(ranges) if ranges.len() > 1 => {
+                return serve_ranges(req, path, metadata, &ranges, head_only, client).await;
+            }
+            RangeResult::Satisfiable(ranges) => ranges.first().copied(),
             RangeResult::Ignore => None,
             RangeResult::Unsatisfiable => {
                 let mut r = text_response(StatusCode::RANGE_NOT_SATISFIABLE, "Range not satisfiable");
@@ -366,6 +369,106 @@ async fn serve_file(
         builder = builder.header(header::LAST_MODIFIED, http_date(modified));
     }
 
+    builder.body(body).unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"))
+}
+
+/// Answers a request for several ranges of a file with a
+/// `multipart/byteranges` body: one part per range, each with its own
+/// `Content-Range`
+async fn serve_ranges(
+    req: &Request<hyper::body::Incoming>,
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    ranges: &[(u64, u64)],
+    head_only: bool,
+    client: SocketAddr,
+) -> Response<HttpBody> {
+    let file_len = metadata.len();
+    let part_type = content_type(path);
+    let boundary = format!(
+        "quick-serve-{:x}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    );
+    let headers: Vec<Bytes> = ranges
+        .iter()
+        .map(|(start, end)| {
+            Bytes::from(format!(
+                "\r\n--{}\r\nContent-Type: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                boundary, part_type, start, end, file_len
+            ))
+        })
+        .collect();
+    let closing = Bytes::from(format!("\r\n--{}--\r\n", boundary));
+    let data_len: u64 = ranges.iter().map(|(start, end)| end - start + 1).sum();
+    let len = data_len + headers.iter().map(|h| h.len() as u64).sum::<u64>() + closing.len() as u64;
+
+    let body = if head_only {
+        empty_body()
+    } else {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(e) => {
+                error!("Failed to open {}: {}", path.display(), e);
+                return text_response(StatusCode::FORBIDDEN, "Cannot read file");
+            }
+        };
+        let name = percent_decode(req.uri().path()).unwrap_or_else(|| req.uri().path().to_string());
+        let transfer = transfers::begin(Protocol::Http, client.ip(), &name, false, Some(data_len));
+        let ranges = ranges.to_vec();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let stats = stats::stats(&Protocol::Http);
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            let count = ranges.len();
+            for ((start, end), header) in ranges.into_iter().zip(headers) {
+                if tx.send(Ok(header)).await.is_err() {
+                    return;
+                }
+                if let Err(e) = file.seek(SeekFrom::Start(start)).await {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+                let mut remaining = end - start + 1;
+                while remaining > 0 {
+                    let want = (remaining as usize).min(CHUNK_SIZE);
+                    let n = match file.read(&mut buf[..want]).await {
+                        Ok(0) => {
+                            let e = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file shrank while being served");
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                    };
+                    if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                        warn!("Transfer of {} interrupted", name);
+                        return;
+                    }
+                    remaining -= n as u64;
+                    stats.add_bytes_sent(n as u64);
+                    transfer.add(n as u64);
+                }
+            }
+            if tx.send(Ok(closing)).await.is_ok() {
+                stats.add_transfer();
+                debug!("Finished sending {} ranges of {}", count, name);
+            }
+        });
+        ChannelBody(rx).boxed()
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::CONTENT_TYPE, format!("multipart/byteranges; boundary={}", boundary))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::SERVER, concat!("quick-serve/", env!("CARGO_PKG_VERSION")));
+    if let Ok(modified) = metadata.modified() {
+        builder = builder.header(header::LAST_MODIFIED, http_date(modified));
+    }
     builder.body(body).unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"))
 }
 
@@ -634,46 +737,62 @@ async fn serve_zip(dir: PathBuf, name: String, url_path: String, client: SocketA
 
 #[derive(Debug, PartialEq)]
 enum RangeResult {
-    /// Inclusive byte range
-    Satisfiable(u64, u64),
-    /// Malformed or multi-range header: serve the whole file
+    /// Inclusive byte ranges, sorted, with overlapping and adjacent ones merged
+    Satisfiable(Vec<(u64, u64)>),
+    /// Malformed header: serve the whole file
     Ignore,
     Unsatisfiable,
 }
 
-/// Parses a single-range `Range` header (`bytes=0-99`, `bytes=100-`, `bytes=-100`)
+/// More ranges than this in one request are not worth a multipart answer
+const MAX_RANGES: usize = 64;
+
+/// Parses a `Range` header: one range or more (`bytes=0-99`, `bytes=100-`,
+/// `bytes=-100`, `bytes=0-99,200-299`)
 fn parse_range(header: &str, len: u64) -> RangeResult {
-    let spec = match header.trim().strip_prefix("bytes=") {
-        Some(s) if !s.contains(',') => s.trim(),
-        _ => return RangeResult::Ignore,
-    };
-    let (start, end) = match spec.split_once('-') {
-        Some(p) => p,
-        None => return RangeResult::Ignore,
-    };
+    let Some(specs) = header.trim().strip_prefix("bytes=") else { return RangeResult::Ignore };
+    let specs: Vec<&str> = specs.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if specs.is_empty() || specs.len() > MAX_RANGES {
+        return RangeResult::Ignore;
+    }
 
-    let (start, end) = match (start.trim(), end.trim()) {
-        ("", "") => return RangeResult::Ignore,
-        ("", suffix) => match suffix.parse::<u64>() {
-            Ok(0) => return RangeResult::Unsatisfiable,
-            Ok(n) => (len.saturating_sub(n), len.saturating_sub(1)),
-            Err(_) => return RangeResult::Ignore,
-        },
-        (start, "") => match start.parse::<u64>() {
-            Ok(s) => (s, len.saturating_sub(1)),
-            Err(_) => return RangeResult::Ignore,
-        },
-        (start, end) => match (start.parse::<u64>(), end.parse::<u64>()) {
-            (Ok(s), Ok(e)) if s <= e => (s, e.min(len.saturating_sub(1))),
-            (Ok(_), Ok(_)) => return RangeResult::Ignore,
-            _ => return RangeResult::Ignore,
-        },
-    };
-
-    if len == 0 || start >= len {
+    let mut ranges = Vec::new();
+    for spec in specs {
+        let Some((start, end)) = spec.split_once('-') else { return RangeResult::Ignore };
+        let range = match (start.trim(), end.trim()) {
+            ("", "") => return RangeResult::Ignore,
+            ("", suffix) => match suffix.parse::<u64>() {
+                Ok(0) => None,
+                Ok(n) => Some((len.saturating_sub(n), len.saturating_sub(1))),
+                Err(_) => return RangeResult::Ignore,
+            },
+            (start, "") => match start.parse::<u64>() {
+                Ok(s) => Some((s, len.saturating_sub(1))),
+                Err(_) => return RangeResult::Ignore,
+            },
+            (start, end) => match (start.parse::<u64>(), end.parse::<u64>()) {
+                (Ok(s), Ok(e)) if s <= e => Some((s, e.min(len.saturating_sub(1)))),
+                _ => return RangeResult::Ignore,
+            },
+        };
+        // Ranges past the end are left out; the others are still served
+        if let Some((start, end)) = range.filter(|(start, _)| len > 0 && *start < len) {
+            ranges.push((start, end));
+        }
+    }
+    if ranges.is_empty() {
         return RangeResult::Unsatisfiable;
     }
-    RangeResult::Satisfiable(start, end)
+
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    RangeResult::Satisfiable(merged)
 }
 
 /// Decodes `%XX` sequences of a URL path. Returns `None` if the result is not
@@ -905,14 +1024,21 @@ mod tests {
 
     #[test]
     fn test_parse_range() {
-        assert_eq!(parse_range("bytes=0-99", 1000), RangeResult::Satisfiable(0, 99));
-        assert_eq!(parse_range("bytes=100-", 1000), RangeResult::Satisfiable(100, 999));
-        assert_eq!(parse_range("bytes=-100", 1000), RangeResult::Satisfiable(900, 999));
-        assert_eq!(parse_range("bytes=-5000", 1000), RangeResult::Satisfiable(0, 999));
-        assert_eq!(parse_range("bytes=900-5000", 1000), RangeResult::Satisfiable(900, 999));
+        let ok = |r: &[(u64, u64)]| RangeResult::Satisfiable(r.to_vec());
+        assert_eq!(parse_range("bytes=0-99", 1000), ok(&[(0, 99)]));
+        assert_eq!(parse_range("bytes=100-", 1000), ok(&[(100, 999)]));
+        assert_eq!(parse_range("bytes=-100", 1000), ok(&[(900, 999)]));
+        assert_eq!(parse_range("bytes=-5000", 1000), ok(&[(0, 999)]));
+        assert_eq!(parse_range("bytes=900-5000", 1000), ok(&[(900, 999)]));
         assert_eq!(parse_range("bytes=1000-", 1000), RangeResult::Unsatisfiable);
         assert_eq!(parse_range("bytes=0-1", 0), RangeResult::Unsatisfiable);
-        assert_eq!(parse_range("bytes=0-1,5-6", 1000), RangeResult::Ignore);
+        // Several ranges: sorted, merged when they touch, those past the end left out
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), ok(&[(0, 1), (5, 6)]));
+        assert_eq!(parse_range("bytes=500-599, 0-9", 1000), ok(&[(0, 9), (500, 599)]));
+        assert_eq!(parse_range("bytes=0-9,10-19,15-30", 1000), ok(&[(0, 30)]));
+        assert_eq!(parse_range("bytes=0-9,2000-", 1000), ok(&[(0, 9)]));
+        assert_eq!(parse_range("bytes=2000-,3000-", 1000), RangeResult::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-1,x", 1000), RangeResult::Ignore);
         assert_eq!(parse_range("items=0-1", 1000), RangeResult::Ignore);
         assert_eq!(parse_range("bytes=abc", 1000), RangeResult::Ignore);
         assert_eq!(parse_range("bytes=9-1", 1000), RangeResult::Ignore);

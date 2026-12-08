@@ -162,6 +162,37 @@ fn answers_range_requests() {
 }
 
 #[test]
+fn answers_requests_for_several_ranges() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+    let data = fixture.read("data.bin");
+    let len = data.len();
+
+    // As download managers and PDF readers ask: parts in one answer
+    let r = request(port, "GET", "/data.bin", &["Range: bytes=500-599, 0-9, -5"]);
+    assert_eq!(r.status, 206);
+    let content_type = r.header("content-type").unwrap().to_string();
+    let boundary = content_type.strip_prefix("multipart/byteranges; boundary=").expect(&content_type);
+    assert_eq!(r.header("content-length"), Some(r.body.len().to_string().as_str()));
+
+    let mut expected = Vec::new();
+    for (start, end) in [(0, 9), (500, 599), (len - 5, len - 1)] {
+        expected.extend_from_slice(
+            format!("\r\n--{}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {}-{}/{}\r\n\r\n", boundary, start, end, len).as_bytes(),
+        );
+        expected.extend_from_slice(&data[start..=end]);
+    }
+    expected.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+    assert!(r.body == expected, "the parts differ");
+
+    // Ranges that overlap are merged into one
+    let r = request(port, "GET", "/data.bin", &["Range: bytes=0-99,50-199"]);
+    assert_eq!(r.status, 206);
+    assert_eq!(r.header("content-range"), Some(format!("bytes 0-199/{}", len).as_str()));
+    assert_eq!(r.body, data[..200]);
+}
+
+#[test]
 fn head_returns_headers_only() {
     let fixture = Fixture::new();
     let (_server, port) = start(&fixture);
