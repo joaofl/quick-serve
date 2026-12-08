@@ -27,6 +27,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
+mod archive;
+mod listing;
+
+use archive::serve_zip;
+use listing::directory_listing;
+
 type HttpBody = BoxBody<Bytes, std::io::Error>;
 
 /// Size of each chunk streamed to the client
@@ -288,6 +294,14 @@ async fn handle(req: &Request<hyper::body::Incoming>, site: &Site, client: Socke
 /// Stores the body of a PUT request as a file. The file is written under a
 /// temporary name and renamed when complete, so an interrupted upload never
 /// leaves a truncated file behind.
+/// An upload is written to `.NAME.part`, then renamed when complete
+const PARTIAL_UPLOAD: &str = ".part";
+
+/// Uploads in progress are not shown
+fn is_partial_upload(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(PARTIAL_UPLOAD)
+}
+
 async fn upload(req: Request<hyper::body::Incoming>, site: &Site, client: SocketAddr) -> Response<HttpBody> {
     if !site.allow_upload {
         let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "Uploads are not allowed (start quick-serve with --upload)");
@@ -312,7 +326,7 @@ async fn upload(req: Request<hyper::body::Incoming>, site: &Site, client: Socket
     }
     let existed = path.exists();
 
-    let partial = parent.join(format!(".{}.part", name));
+    let partial = parent.join(format!(".{}{}", name, PARTIAL_UPLOAD));
     let mut file = match tokio::fs::File::create(&partial).await {
         Ok(f) => f,
         Err(e) => {
@@ -644,71 +658,6 @@ impl Drop for FileBody {
     }
 }
 
-////////////////////////////////////////////////////////////////////////
-// Folders as zip files
-////////////////////////////////////////////////////////////////////////
-
-/// A file or folder to put in a zip: its path in the zip, on disk, its size
-/// and when it was modified
-struct ZipEntry {
-    name: String,
-    path: PathBuf,
-    is_dir: bool,
-    size: u64,
-    modified: Option<std::time::SystemTime>,
-}
-
-/// Everything under `dir`, folders before their content. Symbolic links are
-/// left out, so nothing outside `dir` gets in, and there are no loops.
-fn zip_entries(dir: &Path) -> std::io::Result<Vec<ZipEntry>> {
-    let mut entries = Vec::new();
-    let mut pending = vec![(dir.to_path_buf(), String::new())];
-    while let Some((folder, prefix)) = pending.pop() {
-        let mut children: Vec<_> = std::fs::read_dir(&folder)?.flatten().collect();
-        children.sort_by_key(|e| e.file_name());
-        for child in children {
-            let Ok(meta) = child.path().symlink_metadata() else { continue };
-            let file_name = child.file_name().to_string_lossy().into_owned();
-            // Uploads in progress
-            if file_name.starts_with('.') && file_name.ends_with(".part") {
-                continue;
-            }
-            let name = format!("{}{}", prefix, file_name);
-            if meta.is_dir() {
-                entries.push(ZipEntry { name: format!("{}/", name), path: child.path(), is_dir: true, size: 0, modified: meta.modified().ok() });
-                pending.push((child.path(), format!("{}/", name)));
-            } else if meta.is_file() {
-                entries.push(ZipEntry { name, path: child.path(), is_dir: false, size: meta.len(), modified: meta.modified().ok() });
-            }
-        }
-    }
-    Ok(entries)
-}
-
-/// Sends what is written to it as body chunks
-struct ChannelWriter {
-    tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
-    stats: &'static ServerStats,
-    transfer: TransferHandle,
-    sent: u64,
-}
-
-impl std::io::Write for ChannelWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.tx
-            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the client went away"))?;
-        self.sent += buf.len() as u64;
-        self.stats.add_bytes_sent(buf.len() as u64);
-        self.transfer.add(buf.len() as u64);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A body made of the chunks received on a channel
 struct ChannelBody(tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>);
 
@@ -719,83 +668,6 @@ impl Body for ChannelBody {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         self.0.poll_recv(cx).map(|chunk| chunk.map(|r| r.map(Frame::data)))
     }
-}
-
-fn zip_time(t: Option<std::time::SystemTime>) -> zip::DateTime {
-    use chrono::{Datelike, Timelike};
-    t.map(chrono::DateTime::<chrono::Local>::from)
-        .and_then(|t| zip::DateTime::from_date_and_time(t.year() as u16, t.month() as u8, t.day() as u8, t.hour() as u8, t.minute() as u8, t.second() as u8).ok())
-        .unwrap_or_default()
-}
-
-/// Writes the zip of `entries`, files stored as they are: what is served is
-/// mostly images and archives, which do not compress, and storing is fast
-fn write_zip(entries: &[ZipEntry], out: impl std::io::Write) -> zip::result::ZipResult<()> {
-    let mut zip = zip::ZipWriter::new_stream(std::io::BufWriter::with_capacity(CHUNK_SIZE, out));
-    for entry in entries {
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored)
-            .last_modified_time(zip_time(entry.modified))
-            .large_file(entry.size >= u32::MAX as u64);
-        if entry.is_dir {
-            zip.add_directory(entry.name.as_str(), options)?;
-        } else {
-            zip.start_file(entry.name.as_str(), options)?;
-            let mut file = std::fs::File::open(&entry.path)?;
-            std::io::copy(&mut file, &mut zip)?;
-        }
-    }
-    let mut out = zip.finish()?.into_inner();
-    std::io::Write::flush(&mut out)?;
-    Ok(())
-}
-
-/// Streams the folder `dir` as `name.zip`
-async fn serve_zip(dir: PathBuf, name: String, url_path: String, client: SocketAddr, head_only: bool) -> Response<HttpBody> {
-    let listing = { let dir = dir.clone(); tokio::task::spawn_blocking(move || zip_entries(&dir)).await };
-    let entries = match listing {
-        Ok(Ok(entries)) => entries,
-        Ok(Err(e)) => {
-            error!("Cannot list {}: {}", dir.display(), e);
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Cannot read the folder");
-        }
-        Err(e) => {
-            error!("Cannot list {}: {}", dir.display(), e);
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Cannot read the folder");
-        }
-    };
-
-    let file_name = format!("{}.zip", name.replace(['"', '\\', '/'], "_"));
-    let builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/zip")
-        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", file_name));
-    if head_only {
-        return builder.body(empty_body()).unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"));
-    }
-
-    let files = entries.iter().filter(|e| !e.is_dir).count();
-    let total: u64 = entries.iter().map(|e| e.size).sum();
-    let label = format!("{} (zip)", url_path);
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let transfer = transfers::begin(Protocol::Http, client.ip(), &label, false, Some(total));
-    tokio::task::spawn_blocking(move || {
-        let stats = stats::stats(&Protocol::Http);
-        let mut writer = ChannelWriter { tx: tx.clone(), stats, transfer, sent: 0 };
-        let result = write_zip(&entries, &mut writer);
-        let sent = stats::human_bytes(writer.sent);
-        match result {
-            Ok(()) => {
-                stats.add_transfer();
-                info!("{} downloaded {} as {} ({} files, {})", client.ip(), url_path, file_name, files, sent);
-            }
-            Err(e) => {
-                warn!("Zip of {} for {} interrupted after {}: {}", url_path, client.ip(), sent, e);
-                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-            }
-        }
-    });
-    builder.body(ChannelBody(rx).boxed()).unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"))
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -881,26 +753,6 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Encodes a path segment for use in a URL
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 fn http_date(t: std::time::SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(t)
         .format("%a, %d %b %Y %H:%M:%S GMT")
@@ -943,104 +795,6 @@ fn content_type(path: &Path) -> &'static str {
         "ogg" => "audio/ogg",
         _ => "application/octet-stream",
     }
-}
-
-/// Upload button for directory listings: each file is sent with a PUT
-const UPLOAD_HTML: &str = r#"<div class="upload">
-  <label>Upload files<input id="upload" type="file" multiple hidden></label>
-  <span id="status">or drop files on this page</span>
-</div>
-<script>
-const statusLine = document.getElementById('status');
-async function send(files) {
-  files = [...files];
-  for (const [i, f] of files.entries()) {
-    statusLine.textContent = `Uploading ${f.name} (${i + 1}/${files.length})…`;
-    const r = await fetch(encodeURIComponent(f.name), { method: 'PUT', body: f });
-    if (!r.ok) { statusLine.textContent = `${f.name}: ${r.status} ${await r.text()}`; return; }
-  }
-  location.reload();
-}
-document.getElementById('upload').addEventListener('change', e => send(e.target.files));
-addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
-addEventListener('dragleave', () => document.body.classList.remove('drag'));
-addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); send(e.dataTransfer.files); });
-</script>
-"#;
-
-/// Renders an HTML index of a directory
-async fn directory_listing(dir: &Path, url_path: &str, allow_upload: bool) -> std::io::Result<String> {
-    let mut entries = Vec::new();
-    let mut rd = tokio::fs::read_dir(dir).await?;
-    while let Some(entry) = rd.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let meta = entry.metadata().await.ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let modified = meta.and_then(|m| m.modified().ok());
-        entries.push((is_dir, name, size, modified));
-    }
-    // Directories first, then case-insensitive by name
-    // Hide uploads in progress
-    entries.retain(|(_, name, _, _)| !(name.starts_with('.') && name.ends_with(".part")));
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-
-    let title = html_escape(url_path);
-    let mut rows = String::new();
-    if url_path != "/" {
-        rows.push_str("<tr><td><a href=\"../\">../</a></td><td></td><td></td></tr>\n");
-    }
-    for (is_dir, name, size, modified) in &entries {
-        let href = percent_encode(name) + if *is_dir { "/" } else { "" };
-        let label = html_escape(name) + if *is_dir { "/" } else { "" };
-        let size = if *is_dir { "—".to_string() } else { stats::human_bytes(*size) };
-        let modified = modified
-            .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_default();
-        let class = if *is_dir { "dir" } else { "file" };
-        rows.push_str(&format!(
-            "<tr class=\"{class}\"><td><a href=\"{href}\">{label}</a></td><td class=\"num\">{size}</td><td>{modified}</td></tr>\n"
-        ));
-    }
-
-    Ok(format!(r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Index of {title}</title>
-<style>
-  :root {{ color-scheme: light dark; --fg:#1f2328; --muted:#656d76; --bg:#fff; --row:#f6f8fa; --link:#0969da; }}
-  @media (prefers-color-scheme: dark) {{ :root {{ --fg:#e6edf3; --muted:#8d96a0; --bg:#0d1117; --row:#161b22; --link:#4493f8; }} }}
-  body {{ font: 14px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: var(--fg); background: var(--bg); }}
-  h1 {{ font-size: 1.25rem; font-weight: 600; word-break: break-all; }}
-  table {{ width: 100%; border-collapse: collapse; }}
-  th {{ text-align: left; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--row); padding: .4rem .6rem; }}
-  td {{ padding: .35rem .6rem; font-family: ui-monospace, monospace; }}
-  tr:nth-child(even) td {{ background: var(--row); }}
-  td.num {{ text-align: right; white-space: nowrap; }}
-  a {{ color: var(--link); text-decoration: none; }}
-  a:hover {{ text-decoration: underline; }}
-  tr.dir a {{ font-weight: 600; }}
-  footer {{ margin-top: 1.5rem; color: var(--muted); font-size: 12px; }}
-  .actions a {{ display: inline-block; padding: .3rem .8rem; border: 1px solid var(--link); border-radius: 6px; font-size: 13px; }}
-  .upload {{ margin-top: 1.25rem; display: flex; gap: .75rem; align-items: center; color: var(--muted); }}
-  .upload label {{ padding: .4rem .9rem; border-radius: 6px; background: var(--link); color: #fff; cursor: pointer; }}
-  body.drag {{ outline: 3px dashed var(--link); outline-offset: -10px; }}
-</style>
-</head>
-<body>
-<h1>Index of {title}</h1>
-{zip}<table>
-<thead><tr><th>Name</th><th style="text-align:right">Size</th><th>Modified</th></tr></thead>
-<tbody>
-{rows}</tbody>
-</table>
-{upload}<footer>{count} entries · served by quick-serve {version}</footer>
-</body>
-</html>
-"#, count = entries.len(), version = env!("CARGO_PKG_VERSION"), upload = if allow_upload { UPLOAD_HTML } else { "" },
-    zip = if entries.is_empty() { "" } else { "<p class=\"actions\"><a href=\"?zip\" download>Download all as zip</a></p>\n" }))
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1088,7 +842,6 @@ pub async fn serve(config: ServeConfig, mut shutdown: Shutdown) -> QuickServeRes
     connections.abort_all();
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,39 +879,10 @@ mod tests {
     }
 
     #[test]
-    fn test_percent_encode_roundtrip() {
-        for name in ["a b.txt", "café", "100%.bin", "x#y?z"] {
-            assert_eq!(percent_decode(&percent_encode(name)).as_deref(), Some(name));
-        }
-        assert_eq!(percent_encode("image-1.2_final~.bin"), "image-1.2_final~.bin");
-    }
-
-    #[test]
-    fn test_html_escape() {
-        assert_eq!(html_escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
-    }
-
-    #[test]
     fn test_content_type() {
         assert_eq!(content_type(Path::new("index.HTML")), "text/html; charset=utf-8");
         assert_eq!(content_type(Path::new("rootfs.tar")), "application/x-tar");
         assert_eq!(content_type(Path::new("zImage")), "application/octet-stream");
-    }
-
-    #[tokio::test]
-    async fn test_directory_listing_escapes_and_sorts() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("b<script>.txt"), b"x").unwrap();
-        std::fs::write(dir.path().join("A file.bin"), b"xy").unwrap();
-        std::fs::create_dir(dir.path().join("zdir")).unwrap();
-
-        let html = directory_listing(dir.path(), "/sub/", false).await.unwrap();
-        assert!(html.contains("b&lt;script&gt;.txt"));
-        assert!(!html.contains("b<script>"));
-        assert!(html.contains("href=\"A%20file.bin\""));
-        assert!(html.contains("href=\"../\""));
-        // Directories are listed before files
-        assert!(html.find("zdir/").unwrap() < html.find("A file.bin").unwrap());
     }
 
     #[test]
