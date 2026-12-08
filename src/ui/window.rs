@@ -687,22 +687,23 @@ impl UI {
 
                 // Counters
                 let s = st.snapshot();
-                let counters = match p {
-                    Protocol::Dhcp if bind_all => String::new(),
-                    Protocol::Dhcp => format!("{} packets", s.requests),
-                    Protocol::Ftp | Protocol::Nfs => format!("{} files · {} sent · {} received", s.transfers, human_bytes(s.bytes_sent), human_bytes(s.bytes_received)),
-                    _ => format!("{} requests · {} files · {}", s.requests, s.transfers, human_bytes(s.bytes_sent)),
-                };
-                if *p == Protocol::Dhcp && bind_all {
-                    ui.add(egui::Label::new(RichText::new("⚠ Pick one interface as the address").small().color(state_color(ServerState::Starting, ui))).wrap())
-                        .on_hover_text("The DHCP server hands out addresses in the subnet of the interface it serves on");
-                } else if *p == Protocol::Dhcp {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(counters).small().weak());
-                        self.boot_menu(ui, enabled);
-                    });
-                } else {
-                    ui.label(RichText::new(counters).small().weak());
+                match p {
+                    Protocol::Dhcp if bind_all => {
+                        ui.add(egui::Label::new(RichText::new("⚠ Pick one interface as the address").small().color(state_color(ServerState::Starting, ui))).wrap())
+                            .on_hover_text("The DHCP server hands out addresses in the subnet of the interface it serves on");
+                    }
+                    Protocol::Dhcp => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} packets", s.requests)).small().weak());
+                            self.boot_menu(ui, enabled);
+                        });
+                    }
+                    Protocol::Ftp | Protocol::Nfs => {
+                        ui.label(RichText::new(format!("{} files · {} sent · {} received", s.transfers, human_bytes(s.bytes_sent), human_bytes(s.bytes_received))).small().weak());
+                    }
+                    Protocol::Http | Protocol::Tftp => {
+                        ui.label(RichText::new(format!("{} requests · {} files · {}", s.requests, s.transfers, human_bytes(s.bytes_sent))).small().weak());
+                    }
                 }
 
                 if state == ServerState::Failed {
