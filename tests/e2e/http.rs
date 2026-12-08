@@ -1,0 +1,277 @@
+//! HTTP end-to-end tests, with a minimal HTTP/1.1 client
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use crate::harness::{arg, free_tcp_port, Fixture, Server};
+
+struct Response {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_ascii_lowercase()).map(|s| s.as_str())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Sends a request and reads the whole response. The path is sent as is,
+/// so tests can send paths a normal client would clean up (`/../`).
+fn request(port: u16, method: &str, path: &str, extra_headers: &[&str]) -> Response {
+    request_with_body(port, method, path, extra_headers, &[])
+}
+
+fn request_with_body(port: u16, method: &str, path: &str, extra_headers: &[&str], body: &[u8]) -> Response {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("cannot connect");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n", method, path);
+    for h in extra_headers {
+        req.push_str(h);
+        req.push_str("\r\n");
+    }
+    if !body.is_empty() || method == "PUT" {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("cannot read response");
+
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("no end of headers");
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let body = raw[split + 4..].to_vec();
+
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+
+    Response { status, headers, body }
+}
+
+fn get(port: u16, path: &str) -> Response {
+    request(port, "GET", path, &[])
+}
+
+fn start(fixture: &Fixture) -> (Server, u16) {
+    let port = free_tcp_port();
+    (Server::start(fixture.path(), &[arg("http", port)]), port)
+}
+
+fn start_with_uploads(fixture: &Fixture) -> (Server, u16) {
+    let port = free_tcp_port();
+    (Server::start(fixture.path(), &[arg("http", port), "--upload".into()]), port)
+}
+
+fn put(port: u16, path: &str, body: &[u8]) -> Response {
+    request_with_body(port, "PUT", path, &[], body)
+}
+
+#[test]
+fn downloads_a_large_file_intact() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    let r = get(port, "/data.bin");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-length"), Some(fixture.read("data.bin").len().to_string().as_str()));
+    assert_eq!(r.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(r.header("accept-ranges"), Some("bytes"));
+    assert!(r.header("last-modified").is_some());
+    assert!(r.body == fixture.read("data.bin"), "downloaded file differs");
+}
+
+#[test]
+fn guesses_the_content_type() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    let r = get(port, "/small.txt");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(r.text(), "hello from quick-serve\n");
+}
+
+#[test]
+fn serves_concurrent_downloads() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+    let expected = fixture.read("data.bin");
+
+    let handles: Vec<_> = (0..6).map(|_| std::thread::spawn(move || get(port, "/data.bin"))).collect();
+    for h in handles {
+        let r = h.join().unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.body == expected, "a concurrent download differs");
+    }
+}
+
+#[test]
+fn answers_range_requests() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+    let data = fixture.read("data.bin");
+    let len = data.len();
+
+    let r = request(port, "GET", "/data.bin", &["Range: bytes=100-199"]);
+    assert_eq!(r.status, 206);
+    assert_eq!(r.header("content-range"), Some(format!("bytes 100-199/{}", len).as_str()));
+    assert_eq!(r.body, data[100..200]);
+
+    // Resuming a download: from an offset to the end
+    let r = request(port, "GET", "/data.bin", &["Range: bytes=1000000-"]);
+    assert_eq!(r.status, 206);
+    assert!(r.body == data[1_000_000..]);
+
+    // The last bytes
+    let r = request(port, "GET", "/data.bin", &["Range: bytes=-10"]);
+    assert_eq!(r.status, 206);
+    assert_eq!(r.body, data[len - 10..]);
+
+    let r = request(port, "GET", "/data.bin", &[&format!("Range: bytes={}-", len)]);
+    assert_eq!(r.status, 416);
+    assert_eq!(r.header("content-range"), Some(format!("bytes */{}", len).as_str()));
+}
+
+#[test]
+fn head_returns_headers_only() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    let r = request(port, "HEAD", "/data.bin", &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-length"), Some(fixture.read("data.bin").len().to_string().as_str()));
+    assert!(r.body.is_empty());
+}
+
+#[test]
+fn lists_directories() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    let r = get(port, "/");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    let html = r.text();
+    assert!(html.contains("href=\"data.bin\""), "{}", html);
+    assert!(html.contains("href=\"sub%20dir/\""), "{}", html);
+    assert!(!html.contains("href=\"../\""), "the root has no parent link");
+
+    // Directories get a trailing slash, so relative links work
+    let r = get(port, "/sub%20dir");
+    assert_eq!(r.status, 301);
+    assert_eq!(r.header("location"), Some("/sub%20dir/"));
+
+    let r = get(port, "/sub%20dir/");
+    assert_eq!(r.status, 200);
+    assert!(r.text().contains("href=\"nested%20file.bin\""));
+    assert!(r.text().contains("href=\"../\""));
+
+    // Encoded names are decoded
+    let r = get(port, "/sub%20dir/nested%20file.bin");
+    assert_eq!(r.status, 200);
+    assert!(r.body == fixture.read("sub dir/nested file.bin"));
+}
+
+#[test]
+fn serves_index_html_instead_of_a_listing() {
+    let fixture = Fixture::new();
+    fixture.write("index.html", b"<h1>home</h1>");
+    let (_server, port) = start(&fixture);
+
+    let r = get(port, "/");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "<h1>home</h1>");
+}
+
+#[test]
+fn rejects_bad_requests() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    assert_eq!(get(port, "/nonexistent.bin").status, 404);
+    assert_eq!(get(port, "/../../etc/passwd").status, 400);
+    assert_eq!(get(port, "/%2e%2e/%2e%2e/etc/passwd").status, 400);
+    assert_eq!(get(port, "/bad%zz").status, 400);
+
+    let r = request(port, "DELETE", "/data.bin", &[]);
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow"), Some("GET, HEAD"));
+    assert!(fixture.path().join("data.bin").exists());
+}
+
+#[test]
+fn logs_requests() {
+    let fixture = Fixture::new();
+    let (mut server, port) = start(&fixture);
+
+    get(port, "/small.txt");
+    get(port, "/missing");
+    server.wait_for("\"GET /missing\" 404", Duration::from_secs(5));
+    assert!(server.output().contains("127.0.0.1 \"GET /small.txt\" 200"), "{}", server.output());
+}
+
+#[test]
+fn refuses_uploads_by_default() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    let r = put(port, "/new.bin", b"data");
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow"), Some("GET, HEAD"));
+    assert!(!fixture.path().join("new.bin").exists());
+    // No upload button either
+    assert!(!get(port, "/").text().contains("Upload files"));
+}
+
+#[test]
+fn accepts_uploads_when_allowed() {
+    let fixture = Fixture::new();
+    let (mut server, port) = start_with_uploads(&fixture);
+    let content = crate::harness::test_data(2 * 1024 * 1024 + 7, 9);
+
+    let r = put(port, "/sub%20dir/new%20file.bin", &content);
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert!(fixture.read("sub dir/new file.bin") == content, "uploaded file differs");
+    server.wait_for("uploaded /sub dir/new file.bin (2.0 MiB)", Duration::from_secs(5));
+
+    // Uploading again replaces the file
+    let r = put(port, "/sub%20dir/new%20file.bin", b"short");
+    assert_eq!(r.status, 200);
+    assert_eq!(fixture.read("sub dir/new file.bin"), b"short");
+
+    // No temporary file is left behind
+    let names: Vec<String> = std::fs::read_dir(fixture.path().join("sub dir")).unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.ends_with(".part")), "{:?}", names);
+
+    // The listing offers an upload button
+    let html = get(port, "/").text();
+    assert!(html.contains("Upload files"), "{}", html);
+    assert_eq!(request(port, "DELETE", "/data.bin", &[]).header("allow"), Some("GET, HEAD, PUT"));
+}
+
+#[test]
+fn rejects_bad_uploads() {
+    let fixture = Fixture::new();
+    let (_server, port) = start_with_uploads(&fixture);
+
+    assert_eq!(put(port, "/", b"x").status, 400, "a folder is not a file name");
+    assert_eq!(put(port, "/sub%20dir", b"x").status, 409, "a folder has that name");
+    assert_eq!(put(port, "/missing/file.bin", b"x").status, 409, "the folder does not exist");
+    assert_eq!(put(port, "/../escape.bin", b"x").status, 400);
+    assert!(!fixture.path().parent().unwrap().join("escape.bin").exists());
+}
