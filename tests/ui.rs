@@ -423,6 +423,13 @@ fn screenshots() {
         http(port, "GET", path, b"");
     }
     app.wait_for("\"GET /favicon.ico\" 404");
+
+    // A download in progress: a client that stops reading part way
+    let mut downloading = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(downloading, "GET /rootfs.ext4 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut first = vec![0u8; 16 << 20];
+    downloading.read_exact(&mut first).unwrap();
+    app.wait_for("127.0.0.1 gets /rootfs.ext4");
     // Let the uptime tick past zero
     std::thread::sleep(Duration::from_millis(1500));
 

@@ -781,22 +781,33 @@ impl UI {
         ui.label(RichText::new(format!("Transfers · {}", active.len())).strong().size(15.0));
         ui.add_space(2.0);
         egui::ScrollArea::vertical().id_salt("transfers").max_height(110.0).show(ui, |ui| {
-            egui::Grid::new("transfers").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
-                for t in &active {
-                    ui.label(RichText::new(t.protocol.display_name()).monospace().color(protocol_color(&t.protocol, dark)));
+            for t in &active {
+                ui.horizontal(|ui| {
+                    const TAG: f32 = 48.0;
+                    const BAR: f32 = 260.0;
+                    const RATE: f32 = 90.0;
+                    let height = ui.spacing().interact_size.y;
+                    let tag = RichText::new(t.protocol.display_name()).monospace().color(protocol_color(&t.protocol, dark));
+                    ui.allocate_ui_with_layout(egui::vec2(TAG, height), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.label(tag));
+
+                    // Who and what get the room left
                     let what = if t.upload { format!("{} uploads {}", t.client, t.name) } else { format!("{} gets {}", t.client, t.name) };
-                    ui.add(egui::Label::new(RichText::new(what).monospace()).truncate()).on_hover_text(&t.name);
-                    let rate = format!("{}/s", human_bytes(t.rate() as u64));
+                    let spacing = ui.spacing().item_spacing.x * 3.0;
+                    let width = (ui.available_width() - BAR - RATE - spacing).max(120.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(width);
+                        ui.add(egui::Label::new(RichText::new(&what).monospace()).truncate()).on_hover_text(&what);
+                    });
+
                     let bar = match t.progress() {
                         Some(p) => egui::ProgressBar::new(p).text(format!("{:.0}% of {}", p * 100.0, human_bytes(t.size.unwrap_or(0)))),
                         // Size unknown: how much so far
                         None => egui::ProgressBar::new(0.0).text(human_bytes(t.done)).animate(true),
                     };
-                    ui.add(bar.desired_width(220.0));
-                    ui.label(RichText::new(rate).weak());
-                    ui.end_row();
-                }
-            });
+                    ui.add(bar.desired_width(BAR));
+                    ui.label(RichText::new(format!("{}/s", human_bytes(t.rate() as u64))).weak());
+                });
+            }
         });
         ui.add_space(6.0);
     }
