@@ -9,6 +9,10 @@ use crate::servers::transfers::{self, TransferHandle};
 use async_tftp::packet;
 use async_tftp::server::handlers::{DirHandler, DirHandlerMode};
 use async_tftp::server::{Handler, TftpServerBuilder};
+
+/// The largest block that fits in a UDP datagram on macOS
+#[cfg(target_os = "macos")]
+pub const MACOS_MAX_BLOCK_SIZE: u16 = 8192;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -175,8 +179,12 @@ pub async fn serve(config: ServeConfig, shutdown: Shutdown) -> QuickServeResult<
     let inner = DirHandler::new(&config.path, mode)
         .map_err(|e| QuickServeError::validation(format!("TFTP cannot serve {}: {}", config.path.display(), e)))?;
 
-    let tftpd = TftpServerBuilder::with_handler(StatsHandler { inner, allow_upload: config.allow_upload })
-        .bind(addr)
+    let builder = TftpServerBuilder::with_handler(StatsHandler { inner, allow_upload: config.allow_upload }).bind(addr);
+    // macOS sends no UDP datagram over 9216 bytes (net.inet.udp.maxdgram):
+    // bigger blocks are offered this size instead
+    #[cfg(target_os = "macos")]
+    let builder = builder.block_size_limit(MACOS_MAX_BLOCK_SIZE);
+    let tftpd = builder
         .build()
         .await
         .map_err(|e| QuickServeError::Network(format!("TFTP cannot bind {}: {}", addr, e)))?;

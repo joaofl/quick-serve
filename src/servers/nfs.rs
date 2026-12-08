@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use log::{debug, info, warn};
 use nfs3_server::nfs3_types::nfs3::{
-    createverf3, fattr3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime, set_mode3, set_mtime, set_size3,
+    createverf3, fattr3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime, set_mtime, set_size3,
     specdata3, stable_how,
 };
 use nfs3_server::tcp::{NFSTcp, Builder};
@@ -169,7 +169,7 @@ impl Mirror {
             file.set_len(size).await.map_err(io_error)?;
         }
         #[cfg(unix)]
-        if let set_mode3::Some(mode) = attr.mode {
+        if let nfs3_server::nfs3_types::nfs3::set_mode3::Some(mode) = attr.mode {
             use std::os::unix::fs::PermissionsExt;
             // Keep it writable by us, or we could not serve it anymore
             let mode = (mode | 0o600) & 0o7777;

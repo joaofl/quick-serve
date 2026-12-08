@@ -280,8 +280,11 @@ fn serves_large_blocks() {
     let fixture = Fixture::new();
     let (_server, port) = start(&fixture);
 
-    // The largest block size TFTP allows; on loopback, no fragmentation issue
-    let (data, _, largest) = tftp_get_with_options(port, "data.bin", 65464, 4);
+    // The largest block size TFTP allows; on loopback, no fragmentation issue.
+    // macOS cannot send datagrams that big: the server offers less
+    let (data, accepted, largest) = tftp_get_with_options(port, "data.bin", 65464, 4);
     assert!(data == fixture.read("data.bin"), "downloaded file differs");
-    assert_eq!(largest, 65464);
+    let offered = if cfg!(target_os = "macos") { 8192 } else { 65464 };
+    assert!(accepted.contains(&("blksize".to_string(), offered.to_string())), "{:?}", accepted);
+    assert_eq!(largest, offered);
 }
