@@ -53,12 +53,28 @@ fn request_with_body(port: u16, method: &str, path: &str, extra_headers: &[&str]
 
     let mut lines = head.lines();
     let status = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
-    let headers = lines
+    let headers: HashMap<String, String> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
 
+    let body = if headers.get("transfer-encoding").is_some_and(|v: &String| v.contains("chunked")) { dechunk(&body) } else { body };
     Response { status, headers, body }
+}
+
+/// Decodes a chunked body
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        let line_end = raw.windows(2).position(|w| w == b"\r\n").expect("no chunk size");
+        let size = usize::from_str_radix(std::str::from_utf8(&raw[..line_end]).unwrap().split(';').next().unwrap().trim(), 16).unwrap();
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            return body;
+        }
+        body.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
 }
 
 fn get(port: u16, path: &str) -> Response {
@@ -304,4 +320,37 @@ fn rejects_a_malformed_login() {
     let status = server.wait_exit(Duration::from_secs(10)).expect("should exit");
     assert!(!status.success());
     assert!(server.output().contains("USER:PASSWORD"), "{}", server.output());
+}
+
+#[test]
+fn downloads_a_folder_as_zip() {
+    let fixture = Fixture::new();
+    let (mut server, port) = start(&fixture);
+
+    // The listing offers it
+    assert!(get(port, "/").text().contains("href=\"?zip\""));
+
+    let r = get(port, "/?zip");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/zip"));
+    let disposition = r.header("content-disposition").unwrap().to_string();
+    assert!(disposition.starts_with("attachment; filename=\"") && disposition.ends_with(".zip\""), "{}", disposition);
+
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(r.body)).expect("not a zip");
+    let mut names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["data.bin", "exact.bin", "small.txt", "sub dir/", "sub dir/nested file.bin"]);
+    for name in ["data.bin", "sub dir/nested file.bin"] {
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name(name).unwrap(), &mut content).unwrap();
+        assert!(content == fixture.read(name), "{} differs in the zip", name);
+    }
+    server.wait_for("downloaded / as ", Duration::from_secs(5));
+
+    // A subfolder, named after it
+    let r = get(port, "/sub%20dir/?zip");
+    assert_eq!(r.header("content-disposition"), Some("attachment; filename=\"sub dir.zip\""));
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(r.body)).unwrap();
+    let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+    assert_eq!(names, ["nested file.bin"]);
 }

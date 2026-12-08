@@ -217,8 +217,9 @@ fn tells_clients_what_to_boot() {
     let offer = Packet::from(&raw).unwrap_or_else(|_| panic!("invalid DHCP reply"));
     // BOOTP: the next server, and the file name (NUL-terminated, at 108)
     assert_eq!(offer.siaddr, SERVER_IP);
-    assert_eq!(&raw[108..108 + 22], b"sub dir/nested file.bin\0"[..22].as_ref());
-    assert_eq!(raw[108 + 23], 0);
+    let name: &[u8] = b"sub dir/nested file.bin";
+    assert_eq!(&raw[108..108 + name.len()], name);
+    assert_eq!(raw[108 + name.len()], 0);
     // DHCP options 66 (TFTP server) and 67 (boot file)
     let option = |code: u8| match offer.option(code) {
         Some(DhcpOption::Unrecognized(r)) => r.data.clone(),

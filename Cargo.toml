@@ -68,6 +68,7 @@ egui = {version = "0.38.0", features = ["monochrome_emoji_fonts"], optional = tr
 eframe = {version = "0.38.0", features = ["wayland", "persistence"], optional = true}
 rfd = {version = "0.18.0", optional = true}
 serde = {version = "1.0.229", features = ["derive"], optional = true}
+zip = { version = "9.9.0", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
