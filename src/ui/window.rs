@@ -112,6 +112,11 @@ pub struct UI {
     folder_listing: (String, Vec<String>),
     show_about: bool,
     icon: Option<egui::TextureHandle>,
+    /// Where the window goes when closed while serving
+    #[cfg(feature = "tray")]
+    tray: Option<super::tray::Tray>,
+    /// Quitting, rather than closing to the tray
+    quitting: bool,
 }
 
 impl UI {
@@ -175,12 +180,62 @@ impl UI {
             folder_listing: (String::new(), vec![]),
             show_about: false,
             icon: None,
+            #[cfg(feature = "tray")]
+            tray: None,
+            quitting: false,
         };
 
         for (p, _) in &requested {
             ui.start(p);
         }
         ui
+    }
+
+    /// Puts the app in the system tray: closing the window while serving
+    /// then keeps serving, and the tray brings the window back
+    #[cfg(feature = "tray")]
+    pub fn with_tray(mut self, tray: Option<super::tray::Tray>) -> Self {
+        self.tray = tray;
+        self
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Hides the window instead of closing it, when serving with a tray
+    fn close_to_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "tray")]
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() && self.any_enabled() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info!("Still serving: quick-serve is in the system tray");
+        }
+        #[cfg(not(feature = "tray"))]
+        let _ = ctx;
+    }
+
+    /// Does what was asked from the tray, and keeps it up to date
+    #[cfg(feature = "tray")]
+    fn tray_logic(&mut self, ctx: &egui::Context) {
+        use super::tray::TrayAction;
+        let Some(tray) = &self.tray else { return };
+        for action in tray.actions() {
+            match action {
+                TrayAction::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::StopAll => self.stop_all(),
+                TrayAction::Quit => self.quit(ctx),
+            }
+        }
+        let running: Vec<&str> = PROTOCOL_LIST.iter().filter(|p| self.enabled[p.index()]).map(|p| p.display_name()).collect();
+        if let Some(tray) = &mut self.tray {
+            tray.set_serving(&running);
+        }
     }
 
     /// Replaces the list of local interfaces, for tests and screenshots
@@ -299,7 +354,7 @@ impl UI {
                 }
                 ui.separator();
                 if ui.add(egui::Button::new("Quit").shortcut_text("Ctrl+Q")).clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.quit(&ui.ctx().clone());
                 }
             });
 
@@ -907,7 +962,7 @@ impl UI {
             self.browse();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Q))) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit(&ctx);
         }
 
         // Folders dropped on the window become the served folder
@@ -933,12 +988,19 @@ impl UI {
 }
 
 impl eframe::App for UI {
+    /// Runs every frame, even while the window is hidden in the tray
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(REFRESH);
+        self.sync_with_servers();
+        #[cfg(feature = "tray")]
+        self.tray_logic(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.ctx().request_repaint_after(REFRESH);
         let full_rect = ui.max_rect();
 
-        self.sync_with_servers();
         self.handle_input(ui);
+        self.close_to_tray(&ui.ctx().clone());
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
 

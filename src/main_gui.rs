@@ -52,7 +52,12 @@ async fn main() {
     if let Err(e) = eframe::run_native(
         "Quick-Serve",
         options,
-        Box::new(move |cc| Ok(Box::new(UI::new(cc, sender, logs, &cli_args)))),
+        Box::new(move |cc| {
+            let ui = UI::new(cc, sender, logs, &cli_args);
+            #[cfg(feature = "tray")]
+            let ui = ui.with_tray(quick_serve::ui::tray::Tray::new(&cc.egui_ctx));
+            Ok(Box::new(ui))
+        }),
     ) {
         eprintln!("Failed to open the window: {}", e);
         eprintln!("Use --headless to run without a window");

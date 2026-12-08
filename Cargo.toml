@@ -14,7 +14,9 @@ ui = ["dep:egui", "dep:eframe", "dep:rfd", "dep:serde"]
 # Lets tools (e.g. egui_mcp) see and drive the window: run with EGUI_INSPECTION=1.
 # Development only: it listens on a local port.
 inspection = ["ui", "eframe/inspection"]
-default = ["ui"]
+# An icon in the system tray: the window can be closed while serving
+tray = ["ui", "dep:tray-icon", "dep:zbus"]
+default = ["ui", "tray"]
 
 [lib]
 name = "quick_serve"
@@ -69,6 +71,12 @@ eframe = {version = "0.38.0", features = ["wayland", "persistence"], optional = 
 rfd = {version = "0.18.0", optional = true}
 serde = {version = "1.0.229", features = ["derive"], optional = true}
 zip = { version = "9.9.0", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false, optional = true }
+
+# The tray over D-Bus (StatusNotifierItem), without GTK
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"], optional = true }
+zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
