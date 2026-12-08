@@ -291,9 +291,6 @@ async fn handle(req: &Request<hyper::body::Incoming>, site: &Site, client: Socke
     serve_file(req, &file_path, &metadata, head_only, client).await
 }
 
-/// Stores the body of a PUT request as a file. The file is written under a
-/// temporary name and renamed when complete, so an interrupted upload never
-/// leaves a truncated file behind.
 /// An upload is written to `.NAME.part`, then renamed when complete
 const PARTIAL_UPLOAD: &str = ".part";
 
@@ -302,6 +299,9 @@ fn is_partial_upload(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(PARTIAL_UPLOAD)
 }
 
+/// Stores the body of a PUT request as a file. The file is written under a
+/// temporary name and renamed when complete, so an interrupted upload never
+/// leaves a truncated file behind.
 async fn upload(req: Request<hyper::body::Incoming>, site: &Site, client: SocketAddr) -> Response<HttpBody> {
     if !site.allow_upload {
         let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "Uploads are not allowed (start quick-serve with --upload)");
