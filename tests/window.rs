@@ -17,8 +17,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Toggled, TreeId};
-use egui_inspection::protocol::{read_handshake, read_message, write_message, Request, Response};
+use egui::accesskit::{Action, ActionData, NodeId, Node};
+use egui_inspection::protocol::{write_message, Request, Response};
+
+#[path = "common/inspector.rs"]
+mod inspector;
+use inspector::{is_on, Inspector};
 
 /// Starting a window can be slow on a cold CI machine
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -69,8 +73,13 @@ impl App {
 
     /// Panics with the app's output if it already exited
     fn check_alive(&mut self) {
+        let output = self.output.clone();
+        self.check_alive_with(&output);
+    }
+
+    fn check_alive_with(&mut self, output: &Mutex<String>) {
         if let Some(status) = self.child.try_wait().unwrap() {
-            panic!("quick-serve-gui exited early ({}):\n{}", status, self.output());
+            panic!("quick-serve-gui exited early ({}):\n{}", status, output.lock().unwrap());
         }
     }
 }
@@ -82,80 +91,10 @@ impl Drop for App {
     }
 }
 
-/// A client of egui's inspection protocol
-struct Inspector {
-    stream: TcpStream,
-}
-
-impl Inspector {
-    fn connect(app: &mut App, port: u16) -> Inspector {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            app.check_alive();
-            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-                read_handshake(&mut stream).expect("not an egui inspection peer");
-                return Inspector { stream };
-            }
-            assert!(Instant::now() < deadline, "the window did not open within {:?}:\n{}", TIMEOUT, app.output());
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn request(&mut self, request: Request) -> Response {
-        write_message(&mut self.stream, &request).expect("cannot send to the window");
-        match read_message(&mut self.stream).expect("no answer from the window") {
-            Response::Error { message } => panic!("the window refused {:?}: {}", request, message),
-            response => response,
-        }
-    }
-
-    fn nodes(&mut self) -> Vec<(NodeId, Node)> {
-        match self.request(Request::GetTree) {
-            Response::Tree { accesskit: Some(tree), .. } => tree.nodes,
-            Response::Tree { accesskit: None, .. } => vec![],
-            other => panic!("unexpected answer: {:?}", other),
-        }
-    }
-
-    /// The first widget whose label (or text, for labels) contains `label`
-    fn find(&mut self, label: &str) -> Option<(NodeId, Node)> {
-        self.nodes().into_iter().find(|(_, n)| text_of(n).is_some_and(|t| t.contains(label)))
-    }
-
-    /// Waits until a widget whose label contains `label` is shown
-    fn wait_for(&mut self, app: &mut App, label: &str) -> (NodeId, Node) {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            app.check_alive();
-            if let Some(found) = self.find(label) {
-                return found;
-            }
-            if Instant::now() >= deadline {
-                let shown: Vec<String> = self.nodes().iter().filter_map(|(_, n)| text_of(n).map(String::from)).collect();
-                panic!("{:?} was not shown within {:?}. Shown: {:?}\n{}", label, TIMEOUT, shown, app.output());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn apply(&mut self, events: Vec<egui::Event>) {
-        assert!(matches!(self.request(Request::ApplyEvents { events }), Response::Done));
-    }
-
-    fn act(&mut self, node: NodeId, action: Action, data: Option<ActionData>) {
-        self.apply(vec![egui::Event::AccessKitActionRequest(ActionRequest {
-            action,
-            target_tree: TreeId::ROOT,
-            target_node: node,
-            data,
-        })]);
-    }
-}
-
-/// What a widget says: its label, or the text of a label
-fn text_of(node: &Node) -> Option<&str> {
-    node.label().or_else(|| node.value())
+/// Waits until a widget whose label contains `label` is shown
+fn wait_for(window: &mut Inspector, app: &mut App, label: &str) -> (NodeId, Node) {
+    let output = app.output.clone();
+    window.wait(label, TIMEOUT, &mut || app.check_alive_with(&output), |w| w.find(label))
 }
 
 fn http_get(port: u16, path: &str) -> String {
@@ -181,23 +120,23 @@ fn the_window_opens_serves_and_quits() {
 
     let args = vec![format!("--serve-dir={}", dir.path().display()), "--bind-ip=127.0.0.1".to_string()];
     let mut app = App::start(&args, inspection_port, &settings);
-    let mut window = Inspector::connect(&mut app, inspection_port);
+    let mut window = Inspector::connect(inspection_port, TIMEOUT, &mut || app.check_alive());
 
     // The window shows the folder given on the command line, all servers off
-    window.wait_for(&mut app, "HTTP status: Stopped");
-    let (switch, node) = window.wait_for(&mut app, "HTTP server");
-    assert_ne!(node.toggled(), Some(Toggled::True));
+    wait_for(&mut window, &mut app, "HTTP status: Stopped");
+    let (switch, node) = wait_for(&mut window, &mut app, "HTTP server");
+    assert!(!is_on(&node));
 
     // Pick a free port, and switch HTTP on
-    let (port_field, _) = window.wait_for(&mut app, "HTTP port");
+    let (port_field, _) = wait_for(&mut window, &mut app, "HTTP port");
     window.act(port_field, Action::SetValue, Some(ActionData::NumericValue(http_port as f64)));
-    window.act(switch, Action::Click, None);
-    window.wait_for(&mut app, "HTTP status: Running");
+    window.click(switch);
+    wait_for(&mut window, &mut app, "HTTP status: Running");
 
     let response = http_get(http_port, "/small.txt");
     assert!(response.starts_with("HTTP/1.1 200"), "{}", response);
     assert!(response.ends_with("hello from the window\n"), "{}", response);
-    window.wait_for(&mut app, "\"GET /small.txt\" 200");
+    wait_for(&mut window, &mut app, "\"GET /small.txt\" 200");
 
     // It really renders: keep a screenshot to look at
     match window.request(Request::GetScreenshot { pixels_per_point: Some(1.0) }) {
