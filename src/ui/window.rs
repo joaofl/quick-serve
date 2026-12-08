@@ -39,6 +39,13 @@ struct Settings {
     /// First and last host number the DHCP server hands out, in the
     /// subnet of the address it serves on
     dhcp_pool: [u8; 2],
+    /// File the DHCP server tells clients to boot over TFTP
+    boot_file: String,
+    /// User HTTP and FTP clients must log in as; empty for no login
+    auth_user: String,
+    /// Not saved: it would be in plain text
+    #[serde(skip)]
+    auth_password: String,
 }
 
 impl Default for Settings {
@@ -57,6 +64,9 @@ impl Default for Settings {
             log_level: Level::Info as u8,
             allow_upload: false,
             dhcp_pool: DEFAULT_DHCP_POOL,
+            boot_file: String::new(),
+            auth_user: String::new(),
+            auth_password: String::new(),
         }
     }
 }
@@ -131,6 +141,13 @@ impl UI {
         if cli.upload {
             settings.allow_upload = true;
         }
+        if let Some(file) = &cli.boot_file {
+            settings.boot_file = file.clone();
+        }
+        if let Some((user, password)) = cli.auth.as_deref().and_then(|a| a.split_once(':')) {
+            settings.auth_user = user.to_string();
+            settings.auth_password = password.to_string();
+        }
         if let Some(range) = &cli.dhcp_range {
             match parse_pool(range) {
                 Some(pool) => settings.dhcp_pool = pool,
@@ -188,9 +205,21 @@ impl UI {
             path: self.settings.path.trim().to_string(),
             allow_upload: self.settings.allow_upload,
             dhcp_range: format!("{}-{}", self.settings.dhcp_pool[0], self.settings.dhcp_pool[1]),
+            boot_file: self.settings.boot_file.trim().to_string(),
+            auth: self.auth(),
         };
         if let Err(e) = self.sender.send(msg) {
             log::error!("Failed to send start command: {}", e);
+        }
+    }
+
+    /// `USER:PASSWORD`, or empty when no login is asked for
+    fn auth(&self) -> String {
+        let user = self.settings.auth_user.trim();
+        if user.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}", user, self.settings.auth_password)
         }
     }
 
@@ -411,11 +440,28 @@ impl UI {
                 });
                 ui.end_row();
 
-                // Uploads
+                // Uploads and login
                 ui.label("");
-                ui.add_enabled(!locked, egui::Checkbox::new(&mut self.settings.allow_upload, "Allow uploads"))
-                    .on_hover_text("Let clients upload files: HTTP PUT (and an upload button on listings), FTP and TFTP")
-                    .on_disabled_hover_text(lock_hint);
+                ui.horizontal(|ui| {
+                    ui.add_enabled(!locked, egui::Checkbox::new(&mut self.settings.allow_upload, "Allow uploads"))
+                        .on_hover_text("Let clients upload files: HTTP PUT (and an upload button on listings), FTP and TFTP")
+                        .on_disabled_hover_text(lock_hint);
+                    ui.add_space(16.0);
+                    let login_hint = "Optional: HTTP and FTP clients must log in with this user and password. TFTP has no login.";
+                    ui.label("Login").on_hover_text(login_hint);
+                    ui.add_enabled(!locked, TextEdit::singleline(&mut self.settings.auth_user).hint_text("user").desired_width(90.0))
+                        .accessible_name("Login user")
+                        .on_hover_text(login_hint)
+                        .on_disabled_hover_text(lock_hint);
+                    ui.add_enabled(!locked, TextEdit::singleline(&mut self.settings.auth_password).password(true).hint_text("password").desired_width(110.0))
+                        .accessible_name("Login password")
+                        .on_hover_text(login_hint)
+                        .on_disabled_hover_text(lock_hint);
+                    let user = self.settings.auth_user.trim();
+                    if !user.is_empty() && self.settings.auth_password.is_empty() {
+                        ui.label(RichText::new("⚠ Set a password").small().color(state_color(ServerState::Starting, ui)));
+                    }
+                });
                 ui.end_row();
             });
     }
@@ -567,6 +613,11 @@ impl UI {
                 if *p == Protocol::Dhcp && bind_all {
                     ui.add(egui::Label::new(RichText::new("⚠ Pick one interface as the address").small().color(state_color(ServerState::Starting, ui))).wrap())
                         .on_hover_text("The DHCP server hands out addresses in the subnet of the interface it serves on");
+                } else if *p == Protocol::Dhcp {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(counters).small().weak());
+                        self.boot_menu(ui, enabled);
+                    });
                 } else {
                     ui.label(RichText::new(counters).small().weak());
                 }
@@ -609,6 +660,22 @@ impl UI {
         {
             self.settings.dhcp_pool = DEFAULT_DHCP_POOL;
         }
+    }
+
+    /// Network boot: the file the DHCP server tells clients to boot
+    fn boot_menu(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        let file = self.settings.boot_file.trim();
+        let text = if file.is_empty() { "Boot…".to_string() } else { format!("Boots {}", short_name(file)) };
+        ui.add_enabled_ui(!enabled, |ui| {
+            // Stays open while typing in it
+            let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new(RichText::new(text).small()).config(config).ui(ui, |ui| {
+                let label = ui.label("Boot file");
+                ui.add(TextEdit::singleline(&mut self.settings.boot_file).hint_text("e.g. zImage or pxelinux.0").desired_width(220.0))
+                    .labelled_by(label.id);
+                ui.label(RichText::new("Clients are told to fetch it over TFTP\nfrom the served folder, to boot from the network.\nSwitch TFTP on too. Empty for none.").small().weak());
+            }).0
+        }).response.on_hover_text("Network boot: the file clients are told to boot").on_disabled_hover_text("Stop the server to change its boot file");
     }
 
     fn about(&mut self, ctx: &egui::Context) {
@@ -870,6 +937,16 @@ impl eframe::App for UI {
 ////////////////////////////////////////////////////////////////////////
 // Helpers
 ////////////////////////////////////////////////////////////////////////
+
+/// The last part of a path, shortened to fit on a card
+fn short_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if name.chars().count() > 14 {
+        format!("{}…", name.chars().take(13).collect::<String>())
+    } else {
+        name.to_string()
+    }
+}
 
 fn is_path_separator(c: char) -> bool {
     c == '/' || c == std::path::MAIN_SEPARATOR

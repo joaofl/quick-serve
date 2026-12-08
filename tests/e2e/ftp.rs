@@ -212,3 +212,30 @@ fn refuses_writes_by_default() {
 
     server.wait_for("uploads are not allowed", Duration::from_secs(5));
 }
+
+#[test]
+fn asks_for_a_login_when_set() {
+    let fixture = Fixture::new();
+    let port = free_tcp_port();
+    let mut server = Server::start(fixture.path(), &[arg("ftp", port), "--auth=board:secret".into()]);
+
+    let connect = || {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut ftp = Ftp { control: BufReader::new(stream) };
+        ftp.expect(220);
+        ftp
+    };
+
+    let mut ftp = connect();
+    ftp.command("USER anonymous", 331);
+    ftp.send("PASS guest");
+    assert_eq!(ftp.reply().0, 530, "anonymous is refused");
+    server.wait_for("failed to log in as anonymous", Duration::from_secs(5));
+
+    let mut ftp = connect();
+    ftp.command("USER board", 331);
+    ftp.command("PASS secret", 230);
+    ftp.command("TYPE I", 200);
+    assert_eq!(ftp.retr("small.txt").unwrap(), b"hello from quick-serve\n");
+}

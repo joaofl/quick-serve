@@ -8,7 +8,9 @@ use unftp_core::storage::{Error as StorageError, ErrorKind, Fileinfo, Metadata, 
 use libunftp::notification::{DataEvent, DataListener, EventMeta};
 use unftp_sbe_fs::Filesystem;
 use std::time::Duration;
-use super::server::{bind_error, Protocol, ServeConfig, Shutdown};
+use super::server::{bind_error, Credentials as Login, Protocol, ServeConfig, Shutdown};
+use std::sync::Arc;
+use unftp_core::auth::{AuthenticationError, Authenticator, Credentials, Principal};
 use crate::servers::stats;
 use crate::{QuickServeError, QuickServeResult};
 use tokio::net::TcpListener;
@@ -126,8 +128,28 @@ impl DataListener for StatsListener {
 }
 
 
-/// Serves `config.path` over anonymous FTP until `shutdown` resolves. Clients
-/// can only write if `config.allow_upload` is set.
+/// Lets anyone in, or only with the user and password given
+#[derive(Debug)]
+struct LoginCheck(Option<Login>);
+
+#[async_trait::async_trait]
+impl Authenticator for LoginCheck {
+    async fn authenticate(&self, username: &str, creds: &Credentials) -> Result<Principal, AuthenticationError> {
+        let Some(login) = &self.0 else {
+            return Ok(Principal { username: username.to_string() });
+        };
+        if login.check(username, creds.password.as_deref().unwrap_or("")) {
+            Ok(Principal { username: username.to_string() })
+        } else {
+            warn!("{} failed to log in as {}", creds.source_ip, username);
+            Err(AuthenticationError::BadPassword)
+        }
+    }
+}
+
+/// Serves `config.path` over FTP until `shutdown` resolves: to anyone, or
+/// only with `config.auth`. Clients can only write if `config.allow_upload`
+/// is set.
 pub async fn serve(config: ServeConfig, shutdown: Shutdown) -> QuickServeResult<()> {
     let addr = SocketAddr::new(config.bind_ip, config.port);
 
@@ -138,10 +160,11 @@ pub async fn serve(config: ServeConfig, shutdown: Shutdown) -> QuickServeResult<
 
     let root = config.path.clone();
     let writable = config.allow_upload;
-    let server = libunftp::ServerBuilder::new(Box::new(move || Storage {
+    let storage = Box::new(move || Storage {
         fs: Filesystem::new(&root).expect("Failed to create FTP filesystem backend"),
         writable,
-    }))
+    });
+    let server = libunftp::ServerBuilder::with_authenticator(storage, Arc::new(LoginCheck(config.auth.clone())))
         .greeting("Welcome to quick-serve")
         .passive_ports(PASSIVE_PORTS)
         .notify_data(StatsListener)

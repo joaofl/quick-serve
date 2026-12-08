@@ -275,3 +275,33 @@ fn rejects_bad_uploads() {
     assert_eq!(put(port, "/../escape.bin", b"x").status, 400);
     assert!(!fixture.path().parent().unwrap().join("escape.bin").exists());
 }
+
+#[test]
+fn asks_for_a_login_when_set() {
+    let fixture = Fixture::new();
+    let port = free_tcp_port();
+    let mut server = Server::start(fixture.path(), &[arg("http", port), "--auth=board:secret".into()]);
+    server.wait_for("login as board", Duration::from_secs(5));
+
+    let r = get(port, "/small.txt");
+    assert_eq!(r.status, 401);
+    assert_eq!(r.header("www-authenticate"), Some("Basic realm=\"quick-serve\", charset=\"UTF-8\""));
+    assert!(!r.text().contains("hello"));
+
+    // board:wrong
+    assert_eq!(request(port, "GET", "/small.txt", &["Authorization: Basic Ym9hcmQ6d3Jvbmc="]).status, 401);
+    // board:secret
+    let r = request(port, "GET", "/small.txt", &["Authorization: Basic Ym9hcmQ6c2VjcmV0"]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "hello from quick-serve\n");
+}
+
+#[test]
+fn rejects_a_malformed_login() {
+    let fixture = Fixture::new();
+    let port = free_tcp_port();
+    let mut server = Server::spawn(fixture.path(), "127.0.0.1", &[arg("http", port), "--auth=nopassword".into()]);
+    let status = server.wait_exit(Duration::from_secs(10)).expect("should exit");
+    assert!(!status.success());
+    assert!(server.output().contains("USER:PASSWORD"), "{}", server.output());
+}

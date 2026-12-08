@@ -107,6 +107,46 @@ pub struct ServeConfig {
     pub allow_upload: bool,
     /// First and last address the DHCP server hands out
     pub dhcp_range: Option<(Ipv4Addr, Ipv4Addr)>,
+    /// File the DHCP server tells clients to boot
+    pub boot_file: Option<String>,
+    /// User and password HTTP and FTP clients must log in with
+    pub auth: Option<Credentials>,
+}
+
+/// A user and password
+#[derive(Clone, PartialEq)]
+pub struct Credentials {
+    pub user: String,
+    pub password: String,
+}
+
+/// Never shows the password
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials").field("user", &self.user).field("password", &"***").finish()
+    }
+}
+
+impl Credentials {
+    /// Parses `USER:PASSWORD`; the password may contain `:`
+    pub fn parse(s: &str) -> QuickServeResult<Credentials> {
+        match s.split_once(':') {
+            Some((user, password)) if !user.is_empty() && !password.is_empty() => {
+                Ok(Credentials { user: user.to_string(), password: password.to_string() })
+            }
+            _ => Err(QuickServeError::validation("Use USER:PASSWORD for the login, both not empty")),
+        }
+    }
+
+    /// Whether `user` and `password` match, in a time that does not tell how
+    /// much of them matched
+    pub fn check(&self, user: &str, password: &str) -> bool {
+        fn same(a: &[u8], b: &[u8]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        }
+        // Not short-circuiting, so both are compared
+        same(user.as_bytes(), self.user.as_bytes()) & same(password.as_bytes(), self.password.as_bytes())
+    }
 }
 
 /// Parses a DHCP range: `100-150` (host numbers in the server's /24) or
@@ -182,7 +222,13 @@ pub fn prepare(msg: &CommandMsg) -> QuickServeResult<ServeConfig> {
         _ => validation::validate_path(&path)?,
     }
 
-    Ok(ServeConfig { path, bind_ip, port: msg.port, allow_upload: msg.allow_upload, dhcp_range })
+    let auth = match msg.protocol {
+        Protocol::Http | Protocol::Ftp if !msg.auth.is_empty() => Some(Credentials::parse(&msg.auth)?),
+        _ => None,
+    };
+    let boot_file = Some(msg.boot_file.trim().to_string()).filter(|f| !f.is_empty());
+
+    Ok(ServeConfig { path, bind_ip, port: msg.port, allow_upload: msg.allow_upload, dhcp_range, boot_file, auth })
 }
 
 /// Runs the server of a protocol until `shutdown` resolves
@@ -251,12 +297,19 @@ pub fn server_starter_receiver(channel: &DefaultChannel<CommandMsg>) {
                     }
                 };
 
-                info!("Starting {} server on {}:{}{}", protocol.display_name(), config.bind_ip, config.port,
+                let mut notes = vec![];
+                if config.allow_upload && protocol != Protocol::Dhcp {
+                    notes.push("uploads allowed".to_string());
+                }
+                if let Some(login) = &config.auth {
+                    notes.push(format!("login as {}", login.user));
+                }
+                info!("Starting {} server on {}:{}{}{}", protocol.display_name(), config.bind_ip, config.port,
                     match protocol {
                         Protocol::Dhcp => String::new(),
-                        _ if config.allow_upload => format!(", serving {} (uploads allowed)", config.path.display()),
                         _ => format!(", serving {}", config.path.display()),
-                    });
+                    },
+                    if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) });
 
                 let (stop, shutdown) = Shutdown::new();
                 let p = protocol.clone();
@@ -386,6 +439,8 @@ pub fn server_starter_sender(cli_args: &Cli, channel: &DefaultChannel<CommandMsg
             path: cli_args.serve_dir(),
             allow_upload: cli_args.upload,
             dhcp_range: cli_args.dhcp_range.clone().unwrap_or_default(),
+            boot_file: cli_args.boot_file.clone().unwrap_or_default(),
+            auth: cli_args.auth.clone().unwrap_or_default(),
         };
         if let Err(e) = channel.sender.send(cmd) {
             error!("Failed to send {} start command: {}", protocol.display_name(), e);
@@ -511,6 +566,20 @@ mod tests {
 
     fn cmd(protocol: Protocol, ip: &str, port: u16, path: &str) -> CommandMsg {
         CommandMsg { start: true, protocol, bind_ip: ip.into(), port, path: path.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn test_credentials() {
+        let c = Credentials::parse("board:s3cr:t").unwrap();
+        assert_eq!((c.user.as_str(), c.password.as_str()), ("board", "s3cr:t"), "the password may contain ':'");
+        assert!(c.check("board", "s3cr:t"));
+        assert!(!c.check("board", "s3cr"));
+        assert!(!c.check("Board", "s3cr:t"));
+        assert!(!c.check("", ""));
+        assert!(Credentials::parse("board").is_err());
+        assert!(Credentials::parse(":pass").is_err());
+        assert!(Credentials::parse("user:").is_err());
+        assert!(!format!("{:?}", c).contains("s3cr"), "the password never shows");
     }
 
     #[test]

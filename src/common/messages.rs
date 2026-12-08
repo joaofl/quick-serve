@@ -17,6 +17,10 @@ pub struct CommandMsg {
     pub allow_upload: bool,
     /// DHCP addresses to hand out, `FIRST-LAST`; empty for the default
     pub dhcp_range: String,
+    /// File the DHCP server tells clients to boot over TFTP; empty for none
+    pub boot_file: String,
+    /// `USER:PASSWORD` HTTP and FTP clients must log in with; empty for none
+    pub auth: String,
 }
 
 impl CommandMsg {

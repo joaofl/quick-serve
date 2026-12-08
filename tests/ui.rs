@@ -436,3 +436,38 @@ fn screenshots() {
         image.save(media.join(file)).unwrap();
     }
 }
+
+#[test]
+fn a_login_can_be_required() {
+    let mut app = App::open(&[]);
+    let port = free_tcp_port();
+    app.set_port("HTTP", port);
+    app.type_into("Login user", "board");
+    app.wait_for("Set a password");
+    app.type_into("Login password", "secret");
+    app.step();
+    assert!(!app.shows("Set a password"));
+
+    app.click("HTTP server");
+    app.wait_for("HTTP status: Running");
+    app.wait_for("login as board");
+    assert_eq!(http(port, "GET", "/small.txt", b"").0, 401);
+    assert!(!app.is_enabled("Login password"), "the login is locked while serving");
+}
+
+#[test]
+fn dhcp_can_tell_clients_what_to_boot() {
+    let mut app = App::open(&["-b=127.0.0.1"]);
+    app.set_port("DHCP", free_udp_port());
+    app.click("Boot…");
+    app.click("Boot file");
+    app.harness.get_by_label("Boot file").type_text("small.txt");
+    app.step();
+    app.harness.key_press(Key::Escape);
+    app.step();
+    app.wait_for("Boots small.txt");
+
+    app.click("DHCP server");
+    app.wait_for("DHCP status: Running");
+    app.wait_for("Clients are told to boot small.txt over TFTP from 127.0.0.1");
+}

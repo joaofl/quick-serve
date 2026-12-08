@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use super::server::{bind_error, ServeConfig, Shutdown};
+use super::server::{bind_error, Credentials, ServeConfig, Shutdown};
 use crate::QuickServeResult;
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
@@ -39,6 +39,8 @@ const CHUNK_SIZE: usize = 64 * 1024;
 struct Site {
     root: PathBuf,
     allow_upload: bool,
+    /// User and password clients must send, if any
+    auth: Option<Credentials>,
 }
 
 impl Site {
@@ -67,7 +69,11 @@ async fn receive_request(
     let uri_path = req.uri().path().to_string();
     let request_size = content_length(req.headers());
 
-    let response = if method == Method::PUT {
+    let response = if !authorized(&req, &site) {
+        let mut r = text_response(StatusCode::UNAUTHORIZED, "Log in to see this folder");
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"quick-serve\", charset=\"UTF-8\""));
+        r
+    } else if method == Method::PUT {
         upload(req, &site, client).await
     } else {
         handle(&req, &site, client).await
@@ -84,6 +90,50 @@ async fn receive_request(
     }
 
     Ok(response)
+}
+
+/// Whether the request may go on: no login is asked for, or it sends the
+/// right user and password (HTTP Basic authentication)
+fn authorized(req: &Request<hyper::body::Incoming>, site: &Site) -> bool {
+    let Some(auth) = &site.auth else { return true };
+    req.headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|b64| base64_decode(b64.trim()))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|login| match login.split_once(':') {
+            Some((user, password)) => auth.check(user, password),
+            None => false,
+        })
+}
+
+/// Decodes standard base64 (with or without padding)
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let s = s.trim_end_matches('=').as_bytes();
+    if s.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for chunk in s.chunks(4) {
+        let mut n = 0u32;
+        for (i, c) in chunk.iter().enumerate() {
+            n |= value(*c)? << (18 - 6 * i);
+        }
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..chunk.len()]);
+    }
+    Some(out)
 }
 
 /// Maps a URL path to a path in the served folder: returns the decoded URL
@@ -647,7 +697,7 @@ pub async fn serve(config: ServeConfig, mut shutdown: Shutdown) -> QuickServeRes
     info!("HTTP server listening on {}", addr);
     stats::stats(&Protocol::Http).mark_running();
 
-    let site = Arc::new(Site { root: config.path, allow_upload: config.allow_upload });
+    let site = Arc::new(Site { root: config.path, allow_upload: config.allow_upload, auth: config.auth.clone() });
     let mut connections = JoinSet::new();
 
     loop {
@@ -739,5 +789,16 @@ mod tests {
         assert!(html.contains("href=\"../\""));
         // Directories are listed before files
         assert!(html.find("zdir/").unwrap() < html.find("A file.bin").unwrap());
+    }
+
+    #[test]
+    fn test_base64_decode() {
+        assert_eq!(base64_decode("dXNlcjpwYXNz").unwrap(), b"user:pass");
+        assert_eq!(base64_decode("YQ==").unwrap(), b"a");
+        assert_eq!(base64_decode("YWI=").unwrap(), b"ab");
+        assert_eq!(base64_decode("YWJj").unwrap(), b"abc");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert!(base64_decode("a").is_none());
+        assert!(base64_decode("ab!c").is_none());
     }
 }

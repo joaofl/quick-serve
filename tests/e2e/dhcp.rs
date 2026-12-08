@@ -31,6 +31,16 @@ impl Client {
     }
 
     fn exchange(&self, options: Vec<DhcpOption>) -> Packet {
+        let raw = self.exchange_raw(options);
+        let reply = Packet::from(&raw).unwrap_or_else(|_| panic!("invalid DHCP reply"));
+        assert!(reply.reply);
+        assert_eq!(reply.xid, self.xid);
+        assert_eq!(reply.chaddr, self.mac);
+        reply
+    }
+
+    /// Sends a request and returns the reply as it came, undecoded
+    fn exchange_raw(&self, options: Vec<DhcpOption>) -> Vec<u8> {
         let packet = Packet {
             reply: false,
             hops: 0,
@@ -50,11 +60,7 @@ impl Client {
 
         let mut buf = [0u8; 1500];
         let (n, _) = self.socket.recv_from(&mut buf).expect("no answer from the DHCP server");
-        let reply = Packet::from(&buf[..n]).unwrap_or_else(|_| panic!("invalid DHCP reply"));
-        assert!(reply.reply);
-        assert_eq!(reply.xid, self.xid);
-        assert_eq!(reply.chaddr, self.mac);
-        reply
+        buf[..n].to_vec()
     }
 
     fn discover(&self) -> Packet {
@@ -198,4 +204,36 @@ fn rejects_a_range_outside_the_subnet() {
     let status = server.wait_exit(Duration::from_secs(10)).expect("quick-serve should exit");
     assert_eq!(status.code(), Some(1), "{}", server.output());
     assert!(server.output().contains("must be in the subnet"), "{}", server.output());
+}
+
+#[test]
+fn tells_clients_what_to_boot() {
+    let fixture = Fixture::new();
+    let port = free_udp_port();
+    let mut server = Server::start(fixture.path(), &[arg("dhcp", port), "--boot-file=sub dir/nested file.bin".into()]);
+    let client = Client::new(port, [0x02, 0, 0, 0, 0, 0x09]);
+
+    let raw = client.exchange_raw(vec![DhcpOption::DhcpMessageType(MessageType::Discover)]);
+    let offer = Packet::from(&raw).unwrap_or_else(|_| panic!("invalid DHCP reply"));
+    // BOOTP: the next server, and the file name (NUL-terminated, at 108)
+    assert_eq!(offer.siaddr, SERVER_IP);
+    assert_eq!(&raw[108..108 + 22], b"sub dir/nested file.bin\0"[..22].as_ref());
+    assert_eq!(raw[108 + 23], 0);
+    // DHCP options 66 (TFTP server) and 67 (boot file)
+    let option = |code: u8| match offer.option(code) {
+        Some(DhcpOption::Unrecognized(r)) => r.data.clone(),
+        other => panic!("option {} missing: {:?}", code, other.map(|o| o.code())),
+    };
+    assert_eq!(option(66), b"127.0.0.1");
+    assert_eq!(option(67), b"sub dir/nested file.bin");
+
+    server.wait_for("Clients are told to boot sub dir/nested file.bin over TFTP from 127.0.0.1", Duration::from_secs(5));
+}
+
+#[test]
+fn warns_about_a_missing_boot_file() {
+    let fixture = Fixture::new();
+    let port = free_udp_port();
+    let mut server = Server::start(fixture.path(), &[arg("dhcp", port), "--boot-file=missing.img".into()]);
+    server.wait_for("The boot file missing.img is not in", Duration::from_secs(5));
 }

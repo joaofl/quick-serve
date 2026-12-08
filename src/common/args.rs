@@ -55,6 +55,20 @@ pub struct Cli {
     )] pub dhcp_range: Option<String>,
 
     #[arg(
+        help = "File the DHCP server tells clients to boot (network boot), fetched over TFTP from the served folder",
+        long, required = false,
+        value_name = "FILE",
+        require_equals = true,
+    )] pub boot_file: Option<String>,
+
+    #[arg(
+        help = "Ask HTTP and FTP clients for this user and password (TFTP has no login)",
+        long, required = false,
+        value_name = "USER:PASSWORD",
+        require_equals = true,
+    )] pub auth: Option<String>,
+
+    #[arg(
         help = "Stop serving and exit after SECS seconds",
         short, long, required = false,
         value_name = "SECS",
