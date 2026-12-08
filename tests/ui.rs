@@ -438,6 +438,35 @@ fn screenshots() {
 }
 
 #[test]
+fn transfers_in_progress_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    // Big enough not to fit in the socket buffers of a client that does not read
+    std::fs::write(dir.path().join("big.bin"), vec![7u8; 64 << 20]).unwrap();
+    let mut app = App::open_in(dir, &[], [1100.0, 800.0], 1.0);
+    let port = free_tcp_port();
+    app.set_port("HTTP", port);
+    app.click("HTTP server");
+    app.wait_for("HTTP status: Running");
+    assert!(!app.shows("Transfers"), "no transfers yet");
+
+    // A download that stalls: the client does not read
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(client, "GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    app.wait_for("Transfers · 1");
+    app.wait_for("127.0.0.1 gets /big.bin");
+    app.wait_for("of 64.0 MiB");
+
+    // Once the client goes away, so does the transfer
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.shows("Transfers · 1") {
+        assert!(Instant::now() < deadline, "the transfer is still shown");
+        app.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn a_login_can_be_required() {
     let mut app = App::open(&[]);
     let port = free_tcp_port();

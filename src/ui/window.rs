@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::Sender;
 
 use crate::servers::stats::{self, human_bytes, human_duration, ServerState};
+use crate::servers::transfers;
 use crate::ui::toggle_switch::toggle;
 use crate::utils::logger::{LogBuffer, LogEntry};
 use crate::utils::net::{self, LocalAddr};
@@ -715,6 +716,36 @@ impl UI {
         }
     }
 
+    /// The transfers in progress, if any
+    fn transfers_section(&mut self, ui: &mut egui::Ui) {
+        let active = transfers::active();
+        if active.is_empty() {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        ui.label(RichText::new(format!("Transfers · {}", active.len())).strong().size(15.0));
+        ui.add_space(2.0);
+        egui::ScrollArea::vertical().id_salt("transfers").max_height(110.0).show(ui, |ui| {
+            egui::Grid::new("transfers").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+                for t in &active {
+                    ui.label(RichText::new(t.protocol.display_name()).monospace().color(protocol_color(&t.protocol, dark)));
+                    let what = if t.upload { format!("{} uploads {}", t.client, t.name) } else { format!("{} gets {}", t.client, t.name) };
+                    ui.add(egui::Label::new(RichText::new(what).monospace()).truncate()).on_hover_text(&t.name);
+                    let rate = format!("{}/s", human_bytes(t.rate() as u64));
+                    let bar = match t.progress() {
+                        Some(p) => egui::ProgressBar::new(p).text(format!("{:.0}% of {}", p * 100.0, human_bytes(t.size.unwrap_or(0)))),
+                        // Size unknown: how much so far
+                        None => egui::ProgressBar::new(0.0).text(human_bytes(t.done)).animate(true),
+                    };
+                    ui.add(bar.desired_width(220.0));
+                    ui.label(RichText::new(rate).weak());
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     fn log_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Log").strong().size(15.0));
@@ -922,6 +953,7 @@ impl eframe::App for UI {
                 ui.add_space(10.0);
                 self.servers_section(ui);
                 ui.add_space(6.0);
+                self.transfers_section(ui);
                 self.log_section(ui);
             });
 

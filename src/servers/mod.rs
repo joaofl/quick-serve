@@ -9,3 +9,4 @@ pub mod http;
 pub mod server;
 pub mod stats;
 pub mod tftp;
+pub mod transfers;

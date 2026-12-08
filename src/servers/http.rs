@@ -3,6 +3,7 @@ use log::{debug, info, warn, error};
 use bytes::Bytes;
 use crate::servers::Protocol;
 use crate::servers::stats::{self, ServerStats};
+use crate::servers::transfers::{self, TransferHandle};
 use crate::utils::validation;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 
@@ -190,7 +191,7 @@ async fn handle(req: &Request<hyper::body::Incoming>, site: &Site, client: Socke
         let index = file_path.join("index.html");
         if let Ok(m) = tokio::fs::metadata(&index).await {
             if m.is_file() {
-                return serve_file(req, &index, &m, head_only).await;
+                return serve_file(req, &index, &m, head_only, client).await;
             }
         }
 
@@ -207,7 +208,7 @@ async fn handle(req: &Request<hyper::body::Incoming>, site: &Site, client: Socke
         };
     }
 
-    serve_file(req, &file_path, &metadata, head_only).await
+    serve_file(req, &file_path, &metadata, head_only, client).await
 }
 
 /// Stores the body of a PUT request as a file. The file is written under a
@@ -247,6 +248,8 @@ async fn upload(req: Request<hyper::body::Incoming>, site: &Site, client: Socket
     };
 
     let stats = stats::stats(&Protocol::Http);
+    let expected = Some(content_length(req.headers())).filter(|n| *n > 0);
+    let transfer = transfers::begin(Protocol::Http, client.ip(), &decoded, true, expected);
     let mut received: u64 = 0;
     let mut body = req.into_body();
     while let Some(frame) = body.frame().await {
@@ -270,6 +273,7 @@ async fn upload(req: Request<hyper::body::Incoming>, site: &Site, client: Socket
         }
         received += data.len() as u64;
         stats.add_bytes_received(data.len() as u64);
+        transfer.add(data.len() as u64);
     }
 
     let finished = async {
@@ -296,6 +300,7 @@ async fn serve_file(
     path: &Path,
     metadata: &std::fs::Metadata,
     head_only: bool,
+    client: SocketAddr,
 ) -> Response<HttpBody> {
     let file_len = metadata.len();
 
@@ -335,7 +340,9 @@ async fn serve_file(
                 return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
             }
         }
-        FileBody::new(file, len, path.display().to_string()).boxed()
+        let name = percent_decode(req.uri().path()).unwrap_or_else(|| req.uri().path().to_string());
+        let transfer = transfers::begin(Protocol::Http, client.ip(), &name, false, Some(len));
+        FileBody::new(file, len, name, transfer).boxed()
     };
 
     let mut builder = Response::builder()
@@ -389,10 +396,11 @@ struct FileBody {
     buf: Vec<u8>,
     name: String,
     stats: &'static ServerStats,
+    transfer: TransferHandle,
 }
 
 impl FileBody {
-    fn new(file: tokio::fs::File, len: u64, name: String) -> Self {
+    fn new(file: tokio::fs::File, len: u64, name: String, transfer: TransferHandle) -> Self {
         FileBody {
             file,
             remaining: len,
@@ -400,6 +408,7 @@ impl FileBody {
             buf: vec![0u8; CHUNK_SIZE],
             name,
             stats: stats::stats(&Protocol::Http),
+            transfer,
         }
     }
 }
@@ -431,6 +440,7 @@ impl Body for FileBody {
                 this.remaining -= n as u64;
                 this.sent += n as u64;
                 this.stats.add_bytes_sent(n as u64);
+                this.transfer.add(n as u64);
                 if this.remaining == 0 {
                     this.stats.add_transfer();
                     debug!("Finished sending {} ({})", this.name, stats::human_bytes(this.sent));

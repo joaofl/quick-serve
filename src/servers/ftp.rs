@@ -12,6 +12,7 @@ use super::server::{bind_error, Credentials as Login, Protocol, ServeConfig, Shu
 use std::sync::Arc;
 use unftp_core::auth::{AuthenticationError, Authenticator, Credentials, Principal};
 use crate::servers::stats;
+use crate::servers::transfers::{self, TransferHandle};
 use crate::{QuickServeError, QuickServeResult};
 use tokio::net::TcpListener;
 
@@ -59,7 +60,10 @@ impl StorageBackend<DefaultUser> for Storage {
     async fn get<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P, start_pos: u64)
         -> unftp_core::storage::Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>
     {
-        self.fs.get(user, path, start_pos).await
+        let name = path.as_ref().display().to_string();
+        let size = self.fs.metadata(user, path.as_ref()).await.ok().map(|m| m.len().saturating_sub(start_pos));
+        let reader = self.fs.get(user, path, start_pos).await?;
+        Ok(Box::new(Tracked { inner: reader, transfer: transfers::begin(Protocol::Ftp, FTP_CLIENT, name, false, size) }))
     }
 
     async fn put<P: AsRef<Path> + Send + Debug, R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static>(
@@ -70,7 +74,8 @@ impl StorageBackend<DefaultUser> for Storage {
         start_pos: u64,
     ) -> unftp_core::storage::Result<u64> {
         self.check_writable("store", path.as_ref())?;
-        self.fs.put(user, input, path, start_pos).await
+        let transfer = transfers::begin(Protocol::Ftp, FTP_CLIENT, path.as_ref().display(), true, None);
+        self.fs.put(user, Tracked { inner: input, transfer }, path, start_pos).await
     }
 
     async fn del<P: AsRef<Path> + Send + Debug>(&self, user: &DefaultUser, path: P) -> unftp_core::storage::Result<()> {
@@ -98,6 +103,27 @@ impl StorageBackend<DefaultUser> for Storage {
     }
 }
 
+
+/// Who transfers, as far as the storage knows: it is not told the address
+const FTP_CLIENT: &str = "FTP client";
+
+/// Records the progress of a transfer as it is read
+struct Tracked<R> {
+    inner: R,
+    transfer: TransferHandle,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Tracked<R> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = buf.filled().len() - before;
+        if n > 0 {
+            self.transfer.add(n as u64);
+        }
+        res
+    }
+}
 
 /// Logs FTP file operations and records them in the statistics
 #[derive(Debug)]

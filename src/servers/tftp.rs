@@ -3,6 +3,7 @@ use log::{info, warn};
 use super::server::{Protocol, ServeConfig, Shutdown};
 use crate::{QuickServeError, QuickServeResult};
 use crate::servers::stats::{self, ServerStats};
+use crate::servers::transfers::{self, TransferHandle};
 
 // Create the TFTP server.
 use async_tftp::packet;
@@ -38,7 +39,7 @@ impl Handler for StatsHandler {
             Ok((reader, size)) => {
                 info!("{} RRQ {} ({})", client.ip(), path.display(),
                     size.map(stats::human_bytes).unwrap_or_else(|| "unknown size".into()));
-                Ok((CountingReader::new(reader, client.ip(), path.display().to_string()), size))
+                Ok((CountingReader::new(reader, client.ip(), path.display().to_string(), size), size))
             }
             Err(e) => {
                 warn!("{} RRQ {} failed: {:?}", client.ip(), path.display(), e);
@@ -61,7 +62,7 @@ impl Handler for StatsHandler {
         match self.inner.write_req_open(client, path, size).await {
             Ok(writer) => {
                 info!("{} WRQ {}", client.ip(), path.display());
-                Ok(CountingWriter::new(writer, client.ip(), path.display().to_string()))
+                Ok(CountingWriter::new(writer, client.ip(), path.display().to_string(), size))
             }
             Err(e) => {
                 warn!("{} WRQ {} failed: {:?}", client.ip(), path.display(), e);
@@ -80,11 +81,13 @@ struct CountingReader<R> {
     client: IpAddr,
     name: String,
     stats: &'static ServerStats,
+    transfer: TransferHandle,
 }
 
 impl<R> CountingReader<R> {
-    fn new(inner: R, client: IpAddr, name: String) -> Self {
-        CountingReader { inner, sent: 0, done: false, client, name, stats: stats::stats(&Protocol::Tftp) }
+    fn new(inner: R, client: IpAddr, name: String, size: Option<u64>) -> Self {
+        let transfer = transfers::begin(Protocol::Tftp, client, &name, false, size);
+        CountingReader { inner, sent: 0, done: false, client, name, stats: stats::stats(&Protocol::Tftp), transfer }
     }
 }
 
@@ -101,6 +104,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
             } else {
                 self.sent += n as u64;
                 self.stats.add_bytes_sent(n as u64);
+                self.transfer.add(n as u64);
             }
         }
         res
@@ -125,11 +129,13 @@ struct CountingWriter<W> {
     client: IpAddr,
     name: String,
     stats: &'static ServerStats,
+    transfer: TransferHandle,
 }
 
 impl<W> CountingWriter<W> {
-    fn new(inner: W, client: IpAddr, name: String) -> Self {
-        CountingWriter { inner, received: 0, closed: false, client, name, stats: stats::stats(&Protocol::Tftp) }
+    fn new(inner: W, client: IpAddr, name: String, size: Option<u64>) -> Self {
+        let transfer = transfers::begin(Protocol::Tftp, client, &name, true, size);
+        CountingWriter { inner, received: 0, closed: false, client, name, stats: stats::stats(&Protocol::Tftp), transfer }
     }
 }
 
@@ -139,6 +145,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
         if let Poll::Ready(Ok(n)) = res {
             self.received += n as u64;
             self.stats.add_bytes_received(n as u64);
+            self.transfer.add(n as u64);
         }
         res
     }
