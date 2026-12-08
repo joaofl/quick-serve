@@ -25,9 +25,10 @@ ui = ["dep:egui", "dep:eframe", "dep:rfd", "dep:serde"]
 # Lets tools (e.g. egui_mcp) see and drive the window: run with EGUI_INSPECTION=1.
 # Development only: it listens on a local port.
 inspection = ["ui", "eframe/inspection"]
-# An icon in the system tray: the window can be closed while serving
+# An icon in the system tray: the window can be closed while serving.
+# Experimental: on Wayland a window cannot be hidden, so closing it quits.
 tray = ["ui", "dep:tray-icon", "dep:zbus"]
-default = ["ui", "tray"]
+default = ["ui"]
 
 [lib]
 name = "quick_serve"

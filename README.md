@@ -77,9 +77,6 @@ protocol-agnostic solution.
   one, or drop one on the window.
 - A color-coded log, filtered by level, protocol and text, that can be copied.
 - Light and dark themes, zoom, and settings remembered between runs.
-- An icon in the system tray: closing the window while serving keeps serving, and the icon brings
-  the window back (or stops the servers, or quits). On Linux it needs a desktop that shows tray icons
-  (KDE, Xfce, ..., GNOME with the AppIndicator extension); without one, closing the window quits.
 - Options given on the command line (`quick-serve-gui -d=images --http`) override the saved settings,
   and the servers named start with the window.
 
@@ -156,7 +153,8 @@ Without the GUI (a smaller binary, e.g. for a server or a board):
 cargo build --release --no-default-features
 ```
 
-With the window but without the tray icon: `--no-default-features --features ui`.
+An icon in the system tray, to keep serving with the window closed, is experimental: build with
+`--features tray` (X11, Windows and macOS; on Wayland a window cannot be hidden).
 
 ### Cross-compiling
 
@@ -252,9 +250,9 @@ cargo test --features inspection --test window
 - ✅ A folder as a zip file
 - ✅ Several ranges in one HTTP request
 - ✅ Transfers in progress, in the window
-- ✅ Tray icon
 - ✅ Prebuilt binaries for every release
 - ⬜ More DHCP options (DNS, ...)
+- ⬜ Tray icon, to keep serving with the window closed (experimental: `--features tray`)
 
 ## Author
 
