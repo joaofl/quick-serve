@@ -42,7 +42,7 @@ pub struct Cli {
     )] pub verbose: u8,
 
     #[arg(
-        help = "Let clients upload files (HTTP PUT, FTP, TFTP, NFS); over FTP and NFS, also rename and delete",
+        help = "Let clients upload files (HTTP PUT, WebDAV, FTP, TFTP, NFS); over WebDAV, FTP and NFS, also rename and delete",
         short, long, required = false,
         action = ArgAction::SetTrue,
     )] pub upload: bool,

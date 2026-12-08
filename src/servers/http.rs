@@ -42,11 +42,76 @@ struct Site {
     allow_upload: bool,
     /// User and password clients must send, if any
     auth: Option<Credentials>,
+    /// WebDAV, for the methods other than GET, HEAD and PUT
+    dav: dav_server::DavHandler,
 }
 
 impl Site {
+    fn new(root: PathBuf, allow_upload: bool, auth: Option<Credentials>) -> Site {
+        use dav_server::DavMethodSet;
+        let dav = dav_server::DavHandler::builder()
+            .filesystem(dav_server::localfs::LocalFs::new(&root, true, false, false))
+            .locksystem(dav_server::fakels::FakeLs::new())
+            .methods(if allow_upload { DavMethodSet::WEBDAV_RW } else { DavMethodSet::WEBDAV_RO })
+            .build_handler();
+        Site { root, allow_upload, auth, dav }
+    }
+
     fn allowed_methods(&self) -> &'static str {
-        if self.allow_upload { "GET, HEAD, PUT" } else { "GET, HEAD" }
+        if self.allow_upload {
+            "GET, HEAD, PUT, OPTIONS, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, DELETE, LOCK, UNLOCK"
+        } else {
+            "GET, HEAD, OPTIONS, PROPFIND"
+        }
+    }
+}
+
+/// Methods WebDAV adds to HTTP: they go to the WebDAV handler
+fn is_webdav(method: &Method) -> bool {
+    matches!(
+        method.as_str(),
+        "OPTIONS" | "PROPFIND" | "PROPPATCH" | "MKCOL" | "COPY" | "MOVE" | "DELETE" | "LOCK" | "UNLOCK"
+    )
+}
+
+/// Lets a WebDAV client (a file manager, `davfs2`, Windows' "Map network
+/// drive") see the folder, and change it when uploads are allowed
+async fn webdav(req: Request<hyper::body::Incoming>, site: &Site, client: SocketAddr) -> Response<HttpBody> {
+    // The same checks as for downloads, for the path and where it goes to
+    let destination = req.headers().get("destination").and_then(|v| v.to_str().ok()).map(|d| {
+        d.parse::<hyper::Uri>().map(|u| u.path().to_string()).unwrap_or_else(|_| d.to_string())
+    });
+    for path in std::iter::once(req.uri().path().to_string()).chain(destination) {
+        if let Err(response) = resolve(&path, &site.root, client) {
+            return response;
+        }
+    }
+    let writes = !matches!(req.method().as_str(), "OPTIONS" | "PROPFIND");
+    if writes && !site.allow_upload {
+        let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "Changes are not allowed (start quick-serve with --upload)");
+        r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(site.allowed_methods()));
+        return r;
+    }
+    site.dav.handle(req).await.map(|body| SyncBody(std::sync::Mutex::new(body)).boxed())
+}
+
+/// A body that can be shared between threads, as a response body must: it
+/// is only ever used through `&mut`, so the lock is never taken
+struct SyncBody<B>(std::sync::Mutex<B>);
+
+impl<B: Body + Unpin> Body for SyncBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<B::Data>, B::Error>>> {
+        match self.get_mut().0.get_mut() {
+            Ok(body) => Pin::new(body).poll_frame(cx),
+            Err(poisoned) => Pin::new(poisoned.into_inner()).poll_frame(cx),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.lock().map(|b| b.size_hint()).unwrap_or_default()
     }
 }
 
@@ -76,6 +141,8 @@ async fn receive_request(
         r
     } else if method == Method::PUT {
         upload(req, &site, client).await
+    } else if is_webdav(&method) {
+        webdav(req, &site, client).await
     } else {
         handle(&req, &site, client).await
     };
@@ -987,9 +1054,13 @@ pub async fn serve(config: ServeConfig, mut shutdown: Shutdown) -> QuickServeRes
         .await
         .map_err(|e| bind_error(&Protocol::Http, addr, config.port, e))?;
     info!("HTTP server listening on {}", addr);
+    info!(
+        "It is also a WebDAV share, to mount as a network drive ({})",
+        if config.allow_upload { "read-write" } else { "read-only" }
+    );
     stats::stats(&Protocol::Http).mark_running();
 
-    let site = Arc::new(Site { root: config.path, allow_upload: config.allow_upload, auth: config.auth.clone() });
+    let site = Arc::new(Site::new(config.path, config.allow_upload, config.auth.clone()));
     let mut connections = JoinSet::new();
 
     loop {

@@ -255,8 +255,9 @@ fn rejects_bad_requests() {
 
     let r = request(port, "DELETE", "/data.bin", &[]);
     assert_eq!(r.status, 405);
-    assert_eq!(r.header("allow"), Some("GET, HEAD"));
+    assert_eq!(r.header("allow"), Some("GET, HEAD, OPTIONS, PROPFIND"));
     assert!(fixture.path().join("data.bin").exists());
+    assert_eq!(request(port, "PATCH", "/data.bin", &[]).status, 405);
 }
 
 #[test]
@@ -277,7 +278,7 @@ fn refuses_uploads_by_default() {
 
     let r = put(port, "/new.bin", b"data");
     assert_eq!(r.status, 405);
-    assert_eq!(r.header("allow"), Some("GET, HEAD"));
+    assert_eq!(r.header("allow"), Some("GET, HEAD, OPTIONS, PROPFIND"));
     assert!(!fixture.path().join("new.bin").exists());
     // No upload button either
     assert!(!get(port, "/").text().contains("Upload files"));
@@ -308,7 +309,8 @@ fn accepts_uploads_when_allowed() {
     // The listing offers an upload button
     let html = get(port, "/").text();
     assert!(html.contains("Upload files"), "{}", html);
-    assert_eq!(request(port, "DELETE", "/data.bin", &[]).header("allow"), Some("GET, HEAD, PUT"));
+    let allow = request(port, "PATCH", "/data.bin", &[]).header("allow").unwrap_or_default().to_string();
+    assert!(allow.starts_with("GET, HEAD, PUT,") && allow.contains("DELETE"), "{}", allow);
 }
 
 #[test]
@@ -384,4 +386,93 @@ fn downloads_a_folder_as_zip() {
     let zip = zip::ZipArchive::new(std::io::Cursor::new(r.body)).unwrap();
     let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
     assert_eq!(names, ["nested file.bin"]);
+}
+
+////////////////////////////////////////////////////////////////////////
+// WebDAV: the same server, mounted as a drive
+////////////////////////////////////////////////////////////////////////
+
+const PROPFIND: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><allprop/></propfind>"#;
+
+#[test]
+fn webdav_clients_can_browse() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    // How file managers find out they can mount it
+    let r = request(port, "OPTIONS", "/", &[]);
+    assert_eq!(r.status, 200);
+    assert!(r.header("dav").is_some_and(|d| d.contains('1')), "{:?}", r.headers);
+
+    let r = request_with_body(port, "PROPFIND", "/", &["Depth: 1", "Content-Type: application/xml"], PROPFIND);
+    assert_eq!(r.status, 207, "{}", r.text());
+    let listing = r.text();
+    for name in ["small.txt", "data.bin", "sub%20dir/"] {
+        assert!(listing.contains(name), "{} is not listed:\n{}", name, listing);
+    }
+    assert!(listing.contains(&format!("<D:getcontentlength>{}</D:getcontentlength>", fixture.read("data.bin").len())), "{}", listing);
+
+    // Files are still fetched with GET
+    assert_eq!(get(port, "/sub%20dir/nested%20file.bin").body, fixture.read("sub dir/nested file.bin"));
+}
+
+#[test]
+fn webdav_is_read_only_by_default() {
+    let fixture = Fixture::new();
+    let (_server, port) = start(&fixture);
+
+    for (method, path, headers) in [
+        ("MKCOL", "/new/", vec![]),
+        ("DELETE", "/small.txt", vec![]),
+        ("MOVE", "/small.txt", vec!["Destination: /moved.txt"]),
+    ] {
+        let r = request(port, method, path, &headers);
+        assert_eq!(r.status, 405, "{} {}", method, path);
+    }
+    assert!(fixture.path().join("small.txt").exists());
+    assert!(!fixture.path().join("new").exists());
+}
+
+#[test]
+fn webdav_clients_can_change_the_folder_when_allowed() {
+    let fixture = Fixture::new();
+    let (_server, port) = start_with_uploads(&fixture);
+
+    assert_eq!(request(port, "MKCOL", "/logs/", &[]).status, 201);
+    assert_eq!(put(port, "/logs/boot.log", b"booted\n").status, 201);
+    let r = request(port, "COPY", "/logs/boot.log", &["Destination: http://127.0.0.1/logs/copy.log"]);
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = request(port, "MOVE", "/small.txt", &["Destination: /logs/moved.txt"]);
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(request(port, "DELETE", "/data.bin", &[]).status, 204);
+
+    // Clients that lock before writing (macOS, Windows) get a lock
+    let lock = br#"<?xml version="1.0"?><lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"#;
+    let r = request_with_body(port, "LOCK", "/logs/boot.log", &["Content-Type: application/xml", "Timeout: Second-60"], lock);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.header("lock-token").is_some());
+
+    assert_eq!(fixture.read("logs/boot.log"), b"booted\n");
+    assert_eq!(fixture.read("logs/copy.log"), b"booted\n");
+    assert_eq!(fixture.read("logs/moved.txt"), b"hello from quick-serve\n");
+    assert!(!fixture.path().join("small.txt").exists());
+    assert!(!fixture.path().join("data.bin").exists());
+
+    // Nothing goes outside the folder
+    let r = request(port, "MOVE", "/logs/boot.log", &["Destination: /../escaped.log"]);
+    assert_eq!(r.status, 400);
+    assert!(fixture.path().join("logs/boot.log").exists());
+}
+
+#[test]
+fn webdav_asks_for_the_login() {
+    let fixture = Fixture::new();
+    let port = free_tcp_port();
+    let _server = Server::start(fixture.path(), &[arg("http", port), "--auth=board:s3cret".into()]);
+
+    let r = request_with_body(port, "PROPFIND", "/", &["Depth: 1"], PROPFIND);
+    assert_eq!(r.status, 401);
+    // board:s3cret
+    let r = request_with_body(port, "PROPFIND", "/", &["Depth: 1", "Authorization: Basic Ym9hcmQ6czNjcmV0"], PROPFIND);
+    assert_eq!(r.status, 207);
 }
