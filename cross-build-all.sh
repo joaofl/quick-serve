@@ -55,33 +55,8 @@ for target in "${TARGETS[@]}"; do
 done
 
 
-if [[ "$*" == *--release* ]]; then
-    # Tag the new version
-    version=$(grep '^version =' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
-    notes=$(git log --pretty=format:'- %s' $(git describe --tags --abbrev=0 @^)..@)
-    # notes=$(git log $(git describe --tags --abbrev=0)..HEAD --oneline)
-
-    echo "Creating release v$version with notes:"
-    echo "$notes"
-
-    echo "Tagging the new version..."
-    git tag "v$version" -f
-    git push origin --tags -f
-
-    echo "Creating a release on GitHub..."
-    gh release delete "v$version" || true
-    # Create a release on GitHub and upload the files
-    gh release create "v$version" target/assets/* --title "v$version" --notes "$notes" --generate-notes
-
-    # Publish the new version to crates.io
-    echo; echo "Publishing the new version to crates.io..."
-    read -p "Do you want publish? (y/N): " answer
-    if [[ "$answer" == "y" ]]; then
-        cargo publish --allow-dirty --no-verify
-    else
-        cargo publish --allow-dirty --no-verify --dry-run
-    fi
-fi
-
+# Releases are built and published by GitHub Actions when a version tag is
+# pushed (.github/workflows/release.yml):
+#   git tag v0.5.0 && git push origin v0.5.0
 
 exit 0

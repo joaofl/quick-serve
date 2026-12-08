@@ -9,6 +9,17 @@ repository = "https://github.com/joaofl/quick-serve"
 description = "Quick Serve: A zero-config, multi-platform, multi-protocol standalone server for prompt file serving, with or without GUI."
 categories = ["command-line-utilities", "development-tools"]
 
+# `cargo binstall quick-serve` downloads the binaries of the GitHub release
+# instead of building them (see .github/workflows/release.yml)
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [features]
 ui = ["dep:egui", "dep:eframe", "dep:rfd", "dep:serde"]
 # Lets tools (e.g. egui_mcp) see and drive the window: run with EGUI_INSPECTION=1.
