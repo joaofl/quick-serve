@@ -31,7 +31,7 @@ struct Settings {
     path: String,
     bind_ip: String,
     /// Indexed by `Protocol::index()`
-    ports: [u16; 4],
+    ports: Vec<u16>,
     auto_scroll: bool,
     /// Most verbose level shown in the log: 1=error … 5=trace
     log_level: u8,
@@ -51,7 +51,7 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let mut ports = [0u16; 4];
+        let mut ports = vec![0u16; PROTOCOL_LIST.len()];
         for p in PROTOCOL_LIST {
             ports[p.index()] = p.get_default_port();
         }
@@ -97,9 +97,9 @@ impl RateMeter {
 pub struct UI {
     settings: Settings,
     /// Whether each server was asked to run, indexed by `Protocol::index()`
-    enabled: [bool; 4],
+    enabled: [bool; PROTOCOL_LIST.len()],
     interfaces: Vec<LocalAddr>,
-    log_protocols: [bool; 4],
+    log_protocols: [bool; PROTOCOL_LIST.len()],
     log_general: bool,
     log_search: String,
     rate: RateMeter,
@@ -107,7 +107,7 @@ pub struct UI {
     logs: LogBuffer,
     /// Height of the tallest card of each row in the last frame, so all
     /// cards of a row get the same height
-    card_heights: [f32; 4],
+    card_heights: [f32; PROTOCOL_LIST.len()],
     /// Subfolders of the folder being typed: (folder, names)
     folder_listing: (String, Vec<String>),
     show_about: bool,
@@ -124,12 +124,22 @@ impl UI {
         let mut settings: Settings = cc.storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        // Saved before a protocol was added: it gets its default port
+        for p in PROTOCOL_LIST {
+            if settings.ports.len() <= p.index() {
+                settings.ports.resize(p.index() + 1, 0);
+            }
+            if settings.ports[p.index()] == 0 {
+                settings.ports[p.index()] = p.get_default_port();
+            }
+        }
 
         // Servers requested on the command line override the saved settings,
         // and are started right away
         let requested: Vec<(Protocol, u16)> = [
             (Protocol::Http, cli.http),
             (Protocol::Tftp, cli.tftp),
+            (Protocol::Nfs, cli.nfs),
             (Protocol::Ftp, cli.ftp),
             (Protocol::Dhcp, cli.dhcp),
         ]
@@ -168,15 +178,15 @@ impl UI {
 
         let mut ui = UI {
             settings,
-            enabled: [false; 4],
+            enabled: [false; PROTOCOL_LIST.len()],
             interfaces: net::local_ipv4_addrs(),
-            log_protocols: [true; 4],
+            log_protocols: [true; PROTOCOL_LIST.len()],
             log_general: true,
             log_search: String::new(),
             rate: RateMeter::new(),
             sender,
             logs,
-            card_heights: [0.0; 4],
+            card_heights: [0.0; PROTOCOL_LIST.len()],
             folder_listing: (String::new(), vec![]),
             show_about: false,
             icon: None,
@@ -533,7 +543,8 @@ impl UI {
         });
         ui.add_space(4.0);
 
-        let columns = if ui.available_width() >= 820.0 { 4 } else { 2 };
+        let width = ui.available_width();
+        let columns = if width >= 1050.0 { 5 } else if width >= 640.0 { 3 } else { 2 };
         let hosts = self.hosts();
         for (r, row) in PROTOCOL_LIST.chunks(columns).enumerate() {
             // Every card of a row is as tall as the tallest one was
@@ -641,7 +652,13 @@ impl UI {
                     }
                     let copy = ui.small_button(RichText::new("Copy").small())
                         .accessible_name(format!("Copy {} address", p.display_name()));
-                    if copy.on_hover_text("Copy the address").clicked() {
+                    if *p == Protocol::Nfs {
+                        // An NFS address is no use alone: copy how to mount it
+                        let mount = crate::servers::nfs::mount_command(&first.to_string(), port);
+                        if copy.on_hover_text(format!("Copy the mount command:\n{}", mount)).clicked() {
+                            ui.ctx().copy_text(mount);
+                        }
+                    } else if copy.on_hover_text("Copy the address").clicked() {
                         ui.ctx().copy_text(url.clone());
                     }
                     if hosts.len() > 1 {
@@ -663,7 +680,7 @@ impl UI {
                 let counters = match p {
                     Protocol::Dhcp if bind_all => String::new(),
                     Protocol::Dhcp => format!("{} packets", s.requests),
-                    Protocol::Ftp => format!("{} files · {} sent · {} received", s.transfers, human_bytes(s.bytes_sent), human_bytes(s.bytes_received)),
+                    Protocol::Ftp | Protocol::Nfs => format!("{} files · {} sent · {} received", s.transfers, human_bytes(s.bytes_sent), human_bytes(s.bytes_received)),
                     _ => format!("{} requests · {} files · {}", s.requests, s.transfers, human_bytes(s.bytes_sent)),
                 };
                 if *p == Protocol::Dhcp && bind_all {
@@ -1127,6 +1144,8 @@ fn protocol_color(p: &Protocol, dark: bool) -> Color32 {
         (Protocol::Ftp, false) => Color32::from_rgb(0x82, 0x50, 0xdf),
         (Protocol::Dhcp, true) => Color32::from_rgb(0x39, 0xc5, 0xcf),
         (Protocol::Dhcp, false) => Color32::from_rgb(0x1b, 0x7c, 0x83),
+        (Protocol::Nfs, true) => Color32::from_rgb(0xf7, 0x78, 0xba),
+        (Protocol::Nfs, false) => Color32::from_rgb(0xbf, 0x39, 0x89),
     }
 }
 

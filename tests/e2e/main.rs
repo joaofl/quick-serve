@@ -8,4 +8,5 @@ mod dhcp;
 mod ftp;
 mod http;
 mod lifecycle;
+mod nfs;
 mod tftp;

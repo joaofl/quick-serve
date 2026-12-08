@@ -42,7 +42,7 @@ pub struct Cli {
     )] pub verbose: u8,
 
     #[arg(
-        help = "Let clients upload files (HTTP PUT, FTP, TFTP)",
+        help = "Let clients upload files (HTTP PUT, FTP, TFTP, NFS); over FTP and NFS, also rename and delete",
         short, long, required = false,
         action = ArgAction::SetTrue,
     )] pub upload: bool,
@@ -109,6 +109,15 @@ pub struct Cli {
         require_equals = true,
         value_name = "PORT",
     )] pub tftp: Option<u32>,
+
+    #[arg(
+        default_missing_value = Protocol::Nfs.get_default_port().to_string(),
+        help = format!("Start the NFS server (NFSv3 over TCP) [default port: {}]", Protocol::Nfs.get_default_port().to_string()),
+        long, required = false,
+        num_args = 0..=1,
+        require_equals = true,
+        value_name = "PORT",
+    )] pub nfs: Option<u32>,
 
     #[arg(
         default_missing_value = Protocol::Dhcp.get_default_port().to_string(),

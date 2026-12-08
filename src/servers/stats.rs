@@ -173,7 +173,8 @@ impl ServerStats {
     }
 }
 
-static STATS: [ServerStats; 4] = [
+static STATS: [ServerStats; 5] = [
+    ServerStats::new(),
     ServerStats::new(),
     ServerStats::new(),
     ServerStats::new(),

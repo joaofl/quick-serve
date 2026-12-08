@@ -1134,6 +1134,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
+name = "derive-where"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e2b94854e8576378ccda7c8de8a66ed8b4e8acbd2c50ec3418ea6c8aaf4b567"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2900,6 +2911,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfs3_client"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbd417ac1c53e149098af704c45af89058202cee085ed0f83194eded461bfa0d"
+dependencies = [
+ "bytes",
+ "derive-where",
+ "fastrand",
+ "nfs3_types",
+ "tokio",
+]
+
+[[package]]
+name = "nfs3_macros"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484f11d2f28e3a0da312c2da80eae8a475ee3c7d7ac3b5885dc1497761c980e1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "nfs3_server"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93d71c9f498757aba2a95fb922fc70970ac295a42c96c079b8489cc4bafd292b"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "derive-where",
+ "libc",
+ "nfs3_types",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nfs3_types"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2693473758aa90eb8f2dd2ff4e81836849dabaf67457bc80f1397efcc97f1735"
+dependencies = [
+ "bytes",
+ "derive-where",
+ "nfs3_macros",
+]
+
+[[package]]
 name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3775,6 +3837,8 @@ dependencies = [
  "if-addrs",
  "libunftp",
  "log",
+ "nfs3_client",
+ "nfs3_server",
  "predicates",
  "rfd",
  "serde",

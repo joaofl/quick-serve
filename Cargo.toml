@@ -84,6 +84,7 @@ rfd = {version = "0.18.0", optional = true}
 serde = {version = "1.0.229", features = ["derive"], optional = true}
 zip = { version = "9.9.0", default-features = false }
 tray-icon = { version = "0.28.0", default-features = false, optional = true }
+nfs3_server = "0.12"
 
 # The tray over D-Bus (StatusNotifierItem), without GTK
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -96,6 +97,7 @@ egui_inspection = "0.38.0"
 tempfile = "3.27.0"
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
+nfs3_client = { version = "0.10", features = ["tokio"] }
 
 [profile.release]
 strip = true  # Automatically strip symbols from the binary.

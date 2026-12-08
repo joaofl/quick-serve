@@ -35,7 +35,7 @@ async fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Quick-Serve")
         .with_app_id("quick-serve")
-        .with_inner_size([960.0, 760.0])
+        .with_inner_size([1120.0, 760.0])
         .with_min_inner_size([640.0, 520.0]);
     match eframe::icon_data::from_png_bytes(include_bytes!("../media/icon.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),

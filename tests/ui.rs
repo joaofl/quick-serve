@@ -414,9 +414,10 @@ fn screenshots() {
     for (name, size) in [("zImage", 6_100_000), ("rootfs.ext4", 48_000_000), ("board.dtb", 41_000), ("u-boot.itb", 720_000)] {
         std::fs::write(dir.path().join(name), vec![0u8; size]).unwrap();
     }
-    let mut app = App::open_in(dir, &["--http", "--tftp"], [960.0, 760.0], 2.0);
+    let mut app = App::open_in(dir, &["--http", "--tftp", "--nfs"], [1120.0, 760.0], 2.0);
     app.wait_for("HTTP status: Running");
     app.wait_for("TFTP status: Running");
+    app.wait_for("NFS status: Running");
 
     let port = Protocol::Http.get_default_port();
     for path in ["/", "/board.dtb", "/zImage", "/rootfs.ext4", "/favicon.ico"] {
@@ -442,6 +443,21 @@ fn screenshots() {
         let image = app.harness.render().expect("cannot render: is there a GPU or a software Vulkan driver?");
         image.save(media.join(file)).unwrap();
     }
+}
+
+#[test]
+fn nfs_can_be_switched_on() {
+    let mut app = App::open(&[]);
+    let port = free_tcp_port();
+    app.set_port("NFS", port);
+    app.click("NFS server");
+    app.wait_for("NFS status: Running");
+    // No portmapper: the log says how to mount it, with the port
+    app.wait_for(&format!("port={port},mountport={port}"));
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok(), "NFS is not listening");
+
+    app.click("NFS server");
+    app.wait_for("NFS status: Stopped");
 }
 
 #[test]

@@ -6,6 +6,7 @@ pub mod dhcp;
 pub mod dhcp_server;
 pub mod ftp;
 pub mod http;
+pub mod nfs;
 pub mod server;
 pub mod stats;
 pub mod tftp;

@@ -19,7 +19,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::servers::{dhcp, ftp, http, tftp};
+use crate::servers::{dhcp, ftp, http, nfs, tftp};
 use crate::servers::stats::{self, ServerState};
 use crate::utils::{net, validation};
 use crate::{Cli, CommandMsg, DefaultChannel, QuickServeError, QuickServeResult};
@@ -34,10 +34,11 @@ pub enum Protocol {
     Ftp,
     #[default]
     Http,
+    Nfs,
     Tftp,
 }
 
-pub const PROTOCOL_LIST: [&Protocol; 4] = [&Protocol::Http, &Protocol::Tftp, &Protocol::Ftp, &Protocol::Dhcp];
+pub const PROTOCOL_LIST: [&Protocol; 5] = [&Protocol::Http, &Protocol::Tftp, &Protocol::Ftp, &Protocol::Nfs, &Protocol::Dhcp];
 
 impl Protocol {
     /// Returns the protocol name as a string
@@ -46,6 +47,7 @@ impl Protocol {
             Protocol::Dhcp => "dhcp",
             Protocol::Ftp  => "ftp",
             Protocol::Http => "http",
+            Protocol::Nfs  => "nfs",
             Protocol::Tftp => "tftp",
         }
     }
@@ -56,6 +58,7 @@ impl Protocol {
             Protocol::Dhcp => "DHCP",
             Protocol::Ftp  => "FTP",
             Protocol::Http => "HTTP",
+            Protocol::Nfs  => "NFS",
             Protocol::Tftp => "TFTP",
         }
     }
@@ -67,6 +70,7 @@ impl Protocol {
             Protocol::Tftp => 1,
             Protocol::Ftp  => 2,
             Protocol::Dhcp => 3,
+            Protocol::Nfs  => 4,
         }
     }
 
@@ -92,6 +96,7 @@ impl Protocol {
             Protocol::Ftp  => 2121,
             Protocol::Http => 8080,
             Protocol::Tftp => 6969,
+            Protocol::Nfs  => 11111,
         }
     }
 }
@@ -237,6 +242,7 @@ pub async fn serve(protocol: &Protocol, config: ServeConfig, shutdown: Shutdown)
         Protocol::Http => http::serve(config, shutdown).await,
         Protocol::Ftp => ftp::serve(config, shutdown).await,
         Protocol::Tftp => tftp::serve(config, shutdown).await,
+        Protocol::Nfs => nfs::serve(config, shutdown).await,
         Protocol::Dhcp => dhcp::serve(config, shutdown).await,
     }
 }
@@ -417,6 +423,7 @@ pub fn server_starter_sender(cli_args: &Cli, channel: &DefaultChannel<CommandMsg
         (Protocol::Http, cli_args.http),
         (Protocol::Ftp, cli_args.ftp),
         (Protocol::Tftp, cli_args.tftp),
+        (Protocol::Nfs, cli_args.nfs),
         (Protocol::Dhcp, cli_args.dhcp),
     ]
     .into_iter()
@@ -522,7 +529,7 @@ mod tests {
 
     #[test]
     fn test_protocol_clone_and_eq() {
-        for proto in &[Protocol::Http, Protocol::Ftp, Protocol::Tftp, Protocol::Dhcp] {
+        for proto in &[Protocol::Http, Protocol::Ftp, Protocol::Tftp, Protocol::Nfs, Protocol::Dhcp] {
             let cloned = proto.clone();
             assert_eq!(proto, &cloned);
         }
@@ -533,7 +540,7 @@ mod tests {
     #[test]
     fn test_protocol_list_is_complete() {
         // Every variant should appear exactly once in PROTOCOL_LIST
-        let all = [Protocol::Http, Protocol::Ftp, Protocol::Tftp, Protocol::Dhcp];
+        let all = [Protocol::Http, Protocol::Ftp, Protocol::Tftp, Protocol::Nfs, Protocol::Dhcp];
         for variant in &all {
             assert!(
                 PROTOCOL_LIST.contains(&variant),

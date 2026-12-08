@@ -64,6 +64,8 @@ pub fn protocol_of_target(target: &str) -> Option<Protocol> {
         Some(Protocol::Http)
     } else if target.contains("dhcp") {
         Some(Protocol::Dhcp)
+    } else if target.contains("nfs") {
+        Some(Protocol::Nfs)
     } else {
         None
     }
@@ -117,6 +119,8 @@ mod tests {
     #[test]
     fn test_protocol_of_target() {
         assert_eq!(protocol_of_target("quick_serve::servers::tftp"), Some(Protocol::Tftp));
+        assert_eq!(protocol_of_target("quick_serve::servers::nfs"), Some(Protocol::Nfs));
+        assert_eq!(protocol_of_target("nfs3_server::tcp"), Some(Protocol::Nfs));
         assert_eq!(protocol_of_target("quick_serve::servers::ftp"), Some(Protocol::Ftp));
         assert_eq!(protocol_of_target("quick_serve::servers::http"), Some(Protocol::Http));
         assert_eq!(protocol_of_target("quick_serve::servers::dhcp_server::dhcp_server"), Some(Protocol::Dhcp));
