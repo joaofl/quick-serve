@@ -5160,16 +5160,16 @@ dependencies = [
 
 [[package]]
 name = "unftp-core"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a884aa38af3fe0b85fa742c17b9d9649e7794ce323518ad9ce0d4b2ac50b0e83"
+checksum = "13c0cf49adfa8a2c15b1efa2adbdc99daaf2bd70a21791817822955fe5f37539"
 dependencies = [
  "async-trait",
- "chrono",
  "derive_more",
  "libc",
  "md-5",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "x509-parser",
 ]
